@@ -490,7 +490,12 @@ export function detectSections(
     };
   }
   // Beats per bar from the beat grid (sorted once, binary search).
-  const beatTimes = (result.beats ?? []).map((b) => b?.time).filter((t): t is number => Number.isFinite(t)).sort((a, b) => a - b);
+  const beatTimesRaw = (result.beats ?? []).map((b) => b?.time).filter((t): t is number => Number.isFinite(t)).sort((a, b) => a - b);
+  const beatTimes: number[] = [];
+  for (const t of beatTimesRaw) {
+    const prev = beatTimes[beatTimes.length - 1];
+    if (prev === undefined || t - prev > 1e-9) beatTimes.push(t);
+  }
   const bpbArr: number[] = [];
   for (let k = 0; k < nb; k++) {
     const c = lowerBound(beatTimes, barTimes[k + 1]! - 1e-6) - lowerBound(beatTimes, barTimes[k]! - 1e-6);
