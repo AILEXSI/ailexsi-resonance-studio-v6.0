@@ -14,6 +14,7 @@ import {
 } from "../../src/ui/beat-slicer-lab/labModel";
 import type { LabAudioContext } from "../../src/ui/beat-slicer-lab/labAudio";
 import { labKickBuffer } from "./beat-slicer-lab-signal";
+import { fakeWorkerFactory } from "./beat-slicer-lab-fake-worker";
 import "../../src/styles.css";
 
 const kick = labKickBuffer(120, 24, 0.5);
@@ -146,8 +147,9 @@ describe("BeatSlicerLab component", () => {
     const decode = vi.fn(async () => kick);
     const audio = fakeAudio();
     const onClose = vi.fn();
+    const workers = fakeWorkerFactory("auto");
     await act(async () => {
-      root!.render(<BeatSlicerLab open onClose={onClose} decode={decode} audioContextFactory={() => audio.ctx} />);
+      root!.render(<BeatSlicerLab open onClose={onClose} decode={decode} audioContextFactory={() => audio.ctx} createWorker={workers.factory} />);
     });
     const q = <T extends Element>(sel: string) => host!.querySelector<T>(sel);
     const qa = (sel: string) => host!.querySelectorAll(sel);
@@ -255,8 +257,9 @@ describe("BeatSlicerLab component", () => {
     document.body.appendChild(host);
     root = createRoot(host);
     const decode = vi.fn(async () => kick);
+    const workers = fakeWorkerFactory("auto");
     await act(async () => {
-      root!.render(<BeatSlicerLab open decode={decode} />);
+      root!.render(<BeatSlicerLab open decode={decode} createWorker={workers.factory} />);
     });
     const input = host.querySelector<HTMLInputElement>('[data-testid="beat-lab-input"]')!;
     await act(async () => setFiles(input, ["Song (Drums).wav", "Song (Bass).wav"]));
@@ -272,6 +275,126 @@ describe("BeatSlicerLab component", () => {
     expect(roles[1].value).toBe("drums");
     expect(host.querySelector('[data-testid="beat-lab-stats"]')).toBeNull();
     expect(host.querySelector('[data-testid="beat-lab-validation"]')?.getAttribute("data-code")).toBe("OK");
+  });
+
+  async function openWithDrums(workers: ReturnType<typeof fakeWorkerFactory>) {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const decode = vi.fn(async () => kick);
+    await act(async () => {
+      root!.render(<BeatSlicerLab open decode={decode} createWorker={workers.factory} />);
+    });
+    const input = host.querySelector<HTMLInputElement>('[data-testid="beat-lab-input"]')!;
+    await act(async () => setFiles(input, ["Song (Drums).wav", "Song (Bass).wav"]));
+    await flush();
+    return host;
+  }
+  const q1 = (h: HTMLElement, id: string) => h.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+
+  it("analysis runs in the worker: UI stays usable, result appears only after the worker answers", async () => {
+    const workers = fakeWorkerFactory("manual");
+    const h = await openWithDrums(workers);
+    await act(async () => q1(h, "beat-lab-analyze")!.click());
+    expect(workers.workers).toHaveLength(1);
+    expect(q1(h, "beat-lab-analyzing-note")?.textContent).toContain("Hintergrund");
+    expect(q1(h, "beat-lab-analyze")?.textContent).toBe("Analyse laeuft ...");
+    expect(q1(h, "beat-lab-stats")).toBeNull();
+    // Nothing was computed on this thread: the request is still pending in the worker.
+    expect(workers.workers[0].pending).toHaveLength(1);
+    await act(async () => workers.workers[0].answerPending());
+    await flush();
+    expect(q1(h, "beat-lab-bpm")?.textContent).toBe(`BPM ${wan.bpm!.toFixed(2)}`);
+    expect(q1(h, "beat-lab-analyzing-note")).toBeNull();
+  });
+
+  it("stale run discard: a newer profile run supersedes the first, only the newer result is shown", async () => {
+    const workers = fakeWorkerFactory("manual");
+    const h = await openWithDrums(workers);
+    await act(async () => q1(h, "beat-lab-analyze")!.click());
+    const w0 = workers.workers[0];
+    await act(async () => setSelect(q1(h, "beat-lab-profile") as HTMLSelectElement, "ltx-video"));
+    expect(w0.terminated).toBe(true);
+    expect(workers.workers).toHaveLength(2);
+    await act(async () => w0.answer({ type: "result", runId: 1, result: wan }));
+    expect(q1(h, "beat-lab-stats")).toBeNull();
+    await act(async () => workers.workers[1].answerPending());
+    await flush();
+    expect(h.querySelectorAll('[data-testid="beat-lab-scene-row"]').length).toBe(ltx.scenes.length);
+    expect(q1(h, "beat-lab-stats")?.textContent).toContain("24 fps");
+  });
+
+  it("drums change during analysis cancels the run and never shows its result", async () => {
+    const workers = fakeWorkerFactory("manual");
+    const h = await openWithDrums(workers);
+    await act(async () => q1(h, "beat-lab-analyze")!.click());
+    const roles = h.querySelectorAll<HTMLSelectElement>('[data-testid="beat-lab-role"]');
+    await act(async () => setSelect(roles[1], "drums"));
+    expect(workers.workers[0].terminated).toBe(true);
+    expect(q1(h, "beat-lab-analyzing-note")).toBeNull();
+    await act(async () => workers.workers[0].answer({ type: "result", runId: 1, result: wan }));
+    await flush();
+    expect(q1(h, "beat-lab-stats")).toBeNull();
+  });
+
+  it("Abbrechen terminates the worker and clears the busy state", async () => {
+    const workers = fakeWorkerFactory("manual");
+    const h = await openWithDrums(workers);
+    await act(async () => q1(h, "beat-lab-analyze")!.click());
+    await act(async () => q1(h, "beat-lab-cancel")!.click());
+    expect(workers.workers[0].terminated).toBe(true);
+    expect(q1(h, "beat-lab-analyze")?.textContent).toBe("Analysieren");
+    expect(q1(h, "beat-lab-error")).toBeNull();
+    expect(q1(h, "beat-lab-stats")).toBeNull();
+  });
+
+  it("worker crash shows a typed German error and no partial result", async () => {
+    const workers = fakeWorkerFactory("manual");
+    const h = await openWithDrums(workers);
+    await act(async () => q1(h, "beat-lab-analyze")!.click());
+    await act(async () => workers.workers[0].onerror?.({ message: "boom" }));
+    await flush();
+    expect(q1(h, "beat-lab-error")?.textContent).toContain("Hintergrundanalyse ist abgestuerzt");
+    expect(q1(h, "beat-lab-stats")).toBeNull();
+    expect(q1(h, "beat-lab-analyze")?.textContent).toBe("Analysieren");
+    expect(workers.workers[0].terminated).toBe(true);
+  });
+
+  it("worker error response is shown as a German error", async () => {
+    const workers = fakeWorkerFactory("auto", () => {
+      throw new Error("kaputt");
+    });
+    const h = await openWithDrums(workers);
+    await act(async () => q1(h, "beat-lab-analyze")!.click());
+    await flush();
+    expect(q1(h, "beat-lab-error")?.textContent).toContain("Analyse fehlgeschlagen");
+    expect(q1(h, "beat-lab-stats")).toBeNull();
+  });
+
+  it("without a Worker the lab shows an error and does not analyse on the main thread", async () => {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const decode = vi.fn(async () => kick);
+    await act(async () => {
+      root!.render(<BeatSlicerLab open decode={decode} />);
+    });
+    await act(async () => setFiles(host!.querySelector<HTMLInputElement>('[data-testid="beat-lab-input"]')!, ["Song (Drums).wav"]));
+    await flush();
+    await act(async () => q1(host!, "beat-lab-analyze")!.click());
+    await flush();
+    expect(q1(host, "beat-lab-error")?.textContent).toContain("Hauptthread");
+    expect(q1(host, "beat-lab-stats")).toBeNull();
+  });
+
+  it("closing the lab terminates the worker, also while an analysis is running", async () => {
+    const workers = fakeWorkerFactory("manual");
+    const h = await openWithDrums(workers);
+    await act(async () => q1(h, "beat-lab-analyze")!.click());
+    expect(workers.workers[0].terminated).toBe(false);
+    act(() => root!.unmount());
+    root = undefined;
+    expect(workers.workers[0].terminated).toBe(true);
   });
 
   it("renders nothing when closed", async () => {

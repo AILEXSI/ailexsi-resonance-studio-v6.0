@@ -28,7 +28,6 @@ import {
   guessStemRole,
   planStemImport,
   rangeInView,
-  runLabPipelineAsync,
   scheduleClicks,
   validateStems,
   viewWindow,
@@ -36,6 +35,8 @@ import {
   type MarkerMode,
   type StemRole,
 } from "./labModel.ts";
+import { createAnalysisClient, type AnalysisClient, type CreateAnalysisWorker } from "./analysisClient.ts";
+import { AnalysisError } from "./analysisProtocol.ts";
 import {
   createLabPlayer,
   decodeStemFile,
@@ -52,8 +53,11 @@ export interface BeatSlicerLabProps {
   decode?: StemDecoder;
   /** Injectable for tests; default creates a browser AudioContext on first play. */
   audioContextFactory?: LabAudioContextFactory;
-  /** Injectable for tests; default yields with setTimeout(0) before the analysis. */
-  schedule?: (fn: () => void) => void;
+  /**
+   * Injectable for tests; default creates the module Web Worker. There is no
+   * main thread fallback: without a Worker the analysis shows an error.
+   */
+  createWorker?: CreateAnalysisWorker;
 }
 
 const WAVE_BINS = 1200;
@@ -69,16 +73,16 @@ const VIEW_SPANS: readonly { id: string; label: string; span: number | null }[] 
 
 let stemSeq = 0;
 
-export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, schedule }: BeatSlicerLabProps) {
+export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, createWorker }: BeatSlicerLabProps) {
   if (!open) return null;
-  return <BeatSlicerLabBody onClose={onClose} decode={decode} audioContextFactory={audioContextFactory} schedule={schedule} />;
+  return <BeatSlicerLabBody onClose={onClose} decode={decode} audioContextFactory={audioContextFactory} createWorker={createWorker} />;
 }
 
 function BeatSlicerLabBody({
   onClose,
   decode,
   audioContextFactory,
-  schedule,
+  createWorker,
 }: Omit<BeatSlicerLabProps, "open"> & { decode: StemDecoder }) {
   const [stems, setStems] = useState<LabStem[]>([]);
   const [profileId, setProfileId] = useState(DEFAULT_LAB_PROFILE);
@@ -96,6 +100,7 @@ function BeatSlicerLabBody({
 
   const cacheRef = useRef(createAnalysisCache());
   const playerRef = useRef<LabPlayer | null>(null);
+  const clientRef = useRef<AnalysisClient | null>(null);
   const runIdRef = useRef(0);
   const stemsRef = useRef<LabStem[]>([]);
   const decodeChainRef = useRef(Promise.resolve());
@@ -108,6 +113,10 @@ function BeatSlicerLabBody({
     return () => {
       playerRef.current?.dispose();
       playerRef.current = null;
+      // Lab closed or unmounted: terminate the analysis worker, drop the run.
+      runIdRef.current += 1;
+      clientRef.current?.dispose();
+      clientRef.current = null;
     };
   }, []);
 
@@ -199,6 +208,10 @@ function BeatSlicerLabBody({
       if (!drums || !drums.buffer) return;
       const cached = cacheRef.current.get(drums.id, pid);
       if (cached) {
+        // A cached result also supersedes a run that is still in flight.
+        runIdRef.current += 1;
+        clientRef.current?.cancel();
+        setAnalyzing(false);
         setResult(cached);
         setAnalysisError(null);
         return;
@@ -207,22 +220,33 @@ function BeatSlicerLabBody({
       const stemId = drums.id;
       setAnalyzing(true);
       setAnalysisError(null);
-      runLabPipelineAsync(drums.buffer, pid, schedule).then(
+      if (!clientRef.current) clientRef.current = createAnalysisClient(createWorker);
+      clientRef.current.run(drums.buffer, pid).then(
         (r) => {
-          cacheRef.current.set(stemId, pid, r);
+          // Stale run (newer analysis, drums change, close): never shown, never cached.
           if (runIdRef.current !== runId) return;
+          cacheRef.current.set(stemId, pid, r);
           setResult(r);
           setAnalyzing(false);
         },
         (err: unknown) => {
           if (runIdRef.current !== runId) return;
+          if (err instanceof AnalysisError && (err.code === "CANCELLED" || err.code === "DISPOSED")) return;
+          // Fail closed: typed German error, no partial result.
+          setResult(null);
           setAnalysisError(err instanceof Error ? err.message : String(err));
           setAnalyzing(false);
         },
       );
     },
-    [drums, schedule],
+    [drums, createWorker],
   );
+
+  const cancelAnalysis = () => {
+    runIdRef.current += 1;
+    clientRef.current?.cancel();
+    setAnalyzing(false);
+  };
 
   // A different drums stem (including A to B in one update) invalidates the shown result.
   const drumsId = drums?.id ?? null;
@@ -231,6 +255,7 @@ function BeatSlicerLabBody({
     setAnalyzing(false);
     setAnalysisError(null);
     runIdRef.current += 1;
+    clientRef.current?.cancel();
     if (!drumsId) cacheRef.current.clear();
   }, [drumsId]);
 
@@ -257,7 +282,7 @@ function BeatSlicerLabBody({
 
   const changeProfile = (pid: string) => {
     setProfileId(pid);
-    if (result) {
+    if (result || analyzing) {
       stopPlayback();
       analyze(pid);
     }
@@ -465,6 +490,16 @@ function BeatSlicerLabBody({
           <button type="button" className="primary" data-testid="beat-lab-analyze" disabled={!validation.ok || analyzing} onClick={() => analyze(profileId)}>
             {analyzing ? "Analyse laeuft ..." : "Analysieren"}
           </button>
+          {analyzing ? (
+            <button type="button" data-testid="beat-lab-cancel" onClick={cancelAnalysis}>
+              Abbrechen
+            </button>
+          ) : null}
+          {analyzing ? (
+            <span className="beat-lab-ok" data-testid="beat-lab-analyzing-note">
+              Analyse im Hintergrund, die Oberflaeche bleibt bedienbar.
+            </span>
+          ) : null}
           <fieldset className="beat-lab-mode">
             <legend>Marker</legend>
             <label>

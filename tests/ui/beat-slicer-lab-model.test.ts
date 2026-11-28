@@ -28,7 +28,6 @@ import {
   planStemImport,
   rangeInView,
   runLabPipeline,
-  runLabPipelineAsync,
   scheduleClicks,
   shiftTime,
   synthClick,
@@ -101,14 +100,6 @@ describe("labModel: profiles", () => {
 
   it("pipeline equals the unchanged slicer API", () => {
     expect(JSON.stringify(runLabPipeline(kick, "ltx-video"))).toBe(JSON.stringify(analyzeStemBuffer(kick, { modelProfile: "ltx-video" })));
-  });
-
-  it("async pipeline yields once and resolves to the same result", async () => {
-    const queued: (() => void)[] = [];
-    const p = runLabPipelineAsync(kick, "wan-2.1", (fn) => queued.push(fn));
-    expect(queued.length).toBe(1);
-    queued[0]();
-    expect(JSON.stringify(await p)).toBe(JSON.stringify(wan));
   });
 
   it("analysis cache is keyed by stem and profile", () => {

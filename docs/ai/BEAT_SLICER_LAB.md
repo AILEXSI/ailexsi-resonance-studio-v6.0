@@ -63,13 +63,35 @@ Frames und Rest beziehen sich auf die Analyse.
 * Dekodieren laeuft **nacheinander**, nicht parallel, damit mehrere grosse Dateien nicht gleichzeitig RAM fuellen.
 * `stop()` trennt den Mix `GainNode` (`mixGain.disconnect()`), damit Play/Stop keinen Node Leak erzeugt.
 
-## Rechnen im Hintergrund
+## Rechnen im Hintergrund (Web Worker)
 
-Im Repo gibt es kein Web Worker Muster (`new Worker` kommt in `src` nicht vor). Deshalb laeuft die
-Analyse **asynchron auf dem Hauptthread**: die Seite zeigt zuerst "Analyse laeuft ...", gibt mit
-`setTimeout(0)` einen Frame frei und rechnet dann am Stueck. Auf der Box dauert der echte Drum Stem
-(387 s, 48 kHz) etwa 6,2 s pro Profil; in dieser Zeit reagiert die Oberflaeche nicht. Ein Worker
-waere ein neues Muster und braucht eine eigene Freigabe.
+Die Analyse laeuft in einem **Module Web Worker** (`analysis.worker.ts`, von Vite als eigener Chunk gebaut,
+`new Worker(new URL("./analysis.worker.ts", import.meta.url), { type: "module" })`). Das Dekodieren
+bleibt im Hauptthread (`decodeAudioData` braucht einen AudioContext). Danach werden die Kanaldaten
+**einmal** im Hauptthread kopiert (ein AudioBuffer kann nicht abgetrennt werden) und diese Kopie als
+Transferable an den Worker uebergeben, ohne zweite Kopie. Der Worker mischt auf Mono und ruft
+unveraendert `runLabPipeline` bzw. `analyzeStemBuffer` auf, Ergebnis byte gleich wie im Hauptthread.
+
+* Protokoll (`analysisProtocol.ts`): eine `analyze` Anfrage (Lauf Id, Profil, Samplerate, Kanaele), genau
+  eine `result` oder `error` Antwort mit derselben Lauf Id. Die Behandlung ist eine reine Funktion
+  (`handleAnalysisRequest`), ohne echten Worker testbar. Fehlerhafte Anfragen und Antworten werden
+  abgelehnt (fail closed).
+* Abgeloeste Laeufe (`analysisClient.ts`): ein neuer Lauf, Profilwechsel waehrend der Analyse, ein
+  Wechsel des Drums Stems, "Abbrechen" oder Schliessen terminieren den Worker. Das stoppt die laufende
+  Rechnung wirklich. Der alte Lauf wird mit CANCELLED abgelehnt, spaete Antworten werden verworfen
+  (Lauf Id plus abgehaengte Handler). Ein abgeloestes Ergebnis wird weder angezeigt noch gecacht.
+* Fehler: Worker Absturz oder `onerror` (z. B. zu wenig Speicher), Nachrichtenfehler, ungueltige Antwort,
+  Analysefehler und fehlender Worker ergeben einen typisierten deutschen Fehler in der Oberflaeche,
+  kein Teilergebnis, und der Worker wird beendet. Der naechste Lauf bekommt einen frischen Worker.
+* **Kein stiller Rueckfall:** gibt es keinen `Worker`, zeigt das Labor "Hintergrundanalyse nicht
+  verfuegbar ... Es wird bewusst nicht im Hauptthread gerechnet." Die Analyse laeuft in der App nie im Hauptthread.
+* Beim Schliessen oder Unmount des Labors wird der Worker terminiert.
+* Die synchrone `runLabPipeline` bleibt nur fuer Tests und die Echtdaten Pruefung (und als Funktion im Worker).
+
+Messung (Box, Node `worker_threads` mit dem gebauten Worker Chunk, echter Drum Stem 387 s): der
+Hauptthread war waehrend der Analyse hoechstens etwa 110 ms blockiert (Timer Verzug, Kopie der Kanaele
+und Nachrichtenuebergabe), im Hauptthread dagegen 6608 ms am Stueck. Das ist kein Browser Wert; die
+Messung im echten Browser bzw. der EXE ist ein Human Test.
 
 ## Dateien
 
@@ -77,6 +99,9 @@ waere ein neues Muster und braucht eine eigene Freigabe.
 | --- | --- |
 | `src/ui/beat-slicer-lab/labModel.ts` | reine Logik: Rollen, Pruefung, Profile, Pipeline, Cache, Marker Verschiebung, Szenenliste, Klick Planung, Klick Synthese, Wellenform, Ansicht |
 | `src/ui/beat-slicer-lab/labAudio.ts` | Web Audio: Dekodieren im Webview, Abspieler mit Klicks |
+| `src/ui/beat-slicer-lab/analysisProtocol.ts` | Worker Protokoll, reine Behandlungsfunktion, typisierte Fehler |
+| `src/ui/beat-slicer-lab/analysis.worker.ts` | Module Worker Einstieg |
+| `src/ui/beat-slicer-lab/analysisClient.ts` | Hauptthread Client: Lauf Id, Abloesen, Terminieren, kein Rueckfall |
 | `src/ui/beat-slicer-lab/BeatSlicerLab.tsx` | Overlay Komponente |
 | `src/ui/beat-slicer-lab/beat-slicer-lab.css` | Stile, alle Klassen mit Praefix `beat-lab-` |
 | `src/ui/toolbar/Toolbar.tsx` | optionaler Prop `onOpenBeatLab`, Knopf nur wenn gesetzt |

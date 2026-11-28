@@ -165,7 +165,11 @@ export function isLabProfile(id: string): boolean {
 // Analysis pipeline (pure) and cache per drums stem + profile
 // ---------------------------------------------------------------------------
 
-/** The lab's analysis pipeline: the drums stem through the unchanged StemBeatSlicer API. */
+/**
+ * The lab's analysis pipeline: the drums stem through the unchanged StemBeatSlicer API.
+ * The app runs it only inside the analysis Web Worker (analysisProtocol.ts);
+ * tests and the CLI style real data check call it directly.
+ */
 export function runLabPipeline(drums: AudioBufferLike, profileId: string): StemBeatSlicerResult {
   return analyzeStemBuffer(drums, { modelProfile: profileId });
 }
@@ -188,27 +192,6 @@ export function createAnalysisCache(): AnalysisCache {
     clear: () => map.clear(),
     size: () => map.size,
   };
-}
-
-/**
- * Runs the pipeline after yielding once to the event loop so the UI can paint
- * its "Analyse laeuft" state first. The analysis itself is synchronous (no
- * worker pattern exists in this repo); see docs/ai/BEAT_SLICER_LAB.md.
- */
-export function runLabPipelineAsync(
-  drums: AudioBufferLike,
-  profileId: string,
-  schedule: (fn: () => void) => void = (fn) => setTimeout(fn, 0),
-): Promise<StemBeatSlicerResult> {
-  return new Promise((resolve, reject) => {
-    schedule(() => {
-      try {
-        resolve(runLabPipeline(drums, profileId));
-      } catch (e) {
-        reject(e);
-      }
-    });
-  });
 }
 
 // ---------------------------------------------------------------------------
