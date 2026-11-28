@@ -14,8 +14,16 @@ Es wirft nie. Fehlercodes: `INVALID_INPUT`, `INVALID_OPTIONS`, `INVALID_POOL`, `
 sections, pool?)` baut die Eingabe aus den bestehenden Ergebnissen. `autoCutPlanHash(plan)` liefert einen
 Hash fuer Determinismus-Pruefungen (Lane a ist FNV-1a, Lane b eine eigene Mischung, nicht kryptografisch).
 Grenzen: hoechstens 4096 Szenen, 64 Eintraege pro `sceneIdsByLabel` Override, Pool-Asset-ID hoechstens
-256 Zeichen ohne Steuer-, Bidi- oder Nullbreite-Zeichen, Asset-Dauer hoechstens 24 h. `section.index`
-muss eindeutig und nicht negativ sein.
+256 Zeichen, Asset-Dauer hoechstens 24 h. `section.index` muss eindeutig und nicht negativ sein.
+
+Pool-IDs duerfen keine Zeichen der Unicode Klassen Cc (Steuerzeichen), Cf (Format: Bidi Marken wie U+061C, Joiner,
+Soft Hyphen U+00AD, U+2060 bis U+2064, U+206A bis U+206F, U+FFF9 bis U+FFFB, U+180E, Tag Zeichen), Zl und Zp (U+2028, U+2029)
+und kein U+034F enthalten (sonst `INVALID_POOL`). Dieselbe Klasse filtert den Ollama Szenen Planer. Die 24 h Grenze gilt fuer
+jeden Pool Eintrag, auch fuer Audio und fehlende Assets (Fehler statt stilles Ueberspringen).
+
+Die Auswahl eines Pool Assets pro Schnitt kostet O(log Pool): ein persistenter Segmentbaum ueber der ID Reihenfolge liefert
+das k-te passende Asset und den Rang des Vorgaengers, ohne pro Schnitt eine Liste zu bauen. Auswahl und Hashes sind
+identisch zur Listen Version (19 900 Schnitte mit 10 000 Pool Assets: Millisekunden statt 1,5 bis 12 Sekunden).
 
 ## Regeln
 
