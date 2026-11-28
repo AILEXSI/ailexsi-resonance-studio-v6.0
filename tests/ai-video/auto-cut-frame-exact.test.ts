@@ -11,8 +11,8 @@ const firstFrameAtOrAfter = (startMs: number, fps: number): number => {
 };
 
 describe("frameToMs is exact for the exporter", () => {
-  it("every frame up to 24 h maps to the ms whose first exporter frame is exactly that frame (24, 25, 30, 60 fps)", () => {
-    for (const fps of [24, 25, 30, 60]) {
+  it("every frame up to 24 h maps to the ms whose first exporter frame is exactly that frame (24, 25, 30, 50, 60 fps)", () => {
+    for (const fps of [24, 25, 30, 50, 60]) {
       const frames = 24 * 3600 * fps;
       let bad = 0;
       let prev = -1;
@@ -27,6 +27,22 @@ describe("frameToMs is exact for the exporter", () => {
       expect(bad, `fps ${fps}`).toBe(0);
     }
   }, 120_000);
+
+  it("the QA render cases 129700 ms and 260400 ms at 30 fps: the float value is on the wrong side of the integer, floor covers it", () => {
+    for (const [k, ms] of [
+      [3891, 129_700],
+      [7812, 260_400],
+    ] as const) {
+      const t = exporterTimeMs(k, 30);
+      const rounded = Math.round((k * 1000) / 30);
+      // whichever side the float lands on, the planned ms is never above the exporter's frame time
+      expect(frameToMs(k, 30)).toBeLessThanOrEqual(t);
+      expect(Math.abs(frameToMs(k, 30) - ms)).toBeLessThanOrEqual(1);
+      expect(firstFrameAtOrAfter(frameToMs(k, 30), 30)).toBe(k);
+      // the rounded value is the one that can be late
+      if (t < rounded) expect(firstFrameAtOrAfter(rounded, 30)).toBe(k + 1);
+    }
+  });
 
   it("also exact for other rates up to 240 fps (one hour)", () => {
     for (const fps of [23.976, 29.97, 48, 50, 59.94, 100, 120, 240]) {
@@ -62,7 +78,7 @@ describe("frameToMs is exact for the exporter", () => {
       ],
       scenes: [{ startTime: 0, endTime: dur, energy: 0.8 }],
     };
-    for (const fps of [24, 25, 30, 60]) {
+    for (const fps of [24, 25, 30, 50, 60]) {
       for (const rounding of ["nearest", "ceil"] as const) {
         const r = planAutoCut(input, { fps, rounding });
         expect(r.ok).toBe(true);

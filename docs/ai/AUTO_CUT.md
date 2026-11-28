@@ -95,3 +95,7 @@ Mindestlaenge pro Schnitt wird weiter mit gerundeten ms entschieden. Ein Schnitt
 Mit `timelineOffsetMs` gilt die Genauigkeit, wenn der Offset selbst auf einem Frame liegt. Die Plan Hashes haben sich damit
 absichtlich geaendert (Echtsong, 481 Schnitte): nearest `9d4f4b316f54375c` zu `6246467f608f4596`, ceil `9fac40487413ea4f`
 zu `8c7218e6cf6895af`.
+
+Ein Sonderfall: Bei 30 fps liegt der Export Zeitpunkt von Frame 3891 (und 7812) bei `129699.99999999999` ms statt 129700, weil
+`(i / fps) * 1000` in Gleitkomma knapp unter der ganzen Zahl landet. Mit gerundeten ms (129700) beginnt der Schnitt dort einen Frame
+zu spaet, mit `floor` (129699) nicht. Der Beweis Test deckt 24, 25, 30, 50 und 60 fps fuer jeden Frame bis 24 h ab.
