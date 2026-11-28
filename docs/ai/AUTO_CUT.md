@@ -1,0 +1,70 @@
+# Auto-Cut Planner (PR-A: Schnittplan aus Beat-Raster und Abschnitten)
+
+Modul `src/ai-video/autoCutPlanner.ts`, Tests `tests/ai-video/auto-cut-planner.test.ts`. Gestapelt auf
+`feat/resonance-stem-beat-fullmix` (#31). Reine, deterministische Funktion: sie liest nur Beats, Abschnitte
+und Szenen-Energie und gibt einen lueckenlosen Schnittplan als einfache Daten zurueck. Sie fasst weder
+Session noch Projekt, Datei, Netzwerk, Encoder, Frame Engine, `decoder.ts` noch den Exportpfad an. Das
+Anwenden auf die Timeline (ein Undo-Schritt) und der Song auf A1 folgen in PR-B und PR-C.
+
+## API
+
+`planAutoCut(input, options?)` gibt `{ ok: true, plan }` oder `{ ok: false, error: { code, message } }` zurueck.
+Es wirft nie. Fehlercodes: `INVALID_INPUT`, `INVALID_OPTIONS`, `INVALID_POOL`, `POOL_EMPTY`, `NO_BEATS`,
+`NO_SECTIONS`, `TOO_SHORT`. `autoCutInputFrom(slicerResult, sections, pool?)` baut die Eingabe aus den
+bestehenden Ergebnissen. `autoCutPlanHash(plan)` liefert einen Hash fuer Determinismus-Pruefungen.
+
+## Regeln
+
+- Jeder innere Schnitt liegt exakt auf einem Beat (vor der Frame-Rundung). Innere Abschnittsgrenzen werden
+  zuerst auf den naechsten Beat gelegt. Nur 0 und das Songende sind keine Beats.
+- Kein Schnitt kreuzt eine Abschnittsgrenze. Abschnitte unter der Mindestlaenge werden vom Nachbarn
+  aufgenommen (Warnung `SECTION_ABSORBED`).
+- Keine Luecken, keine Ueberlappung: Nachbarn teilen genau einen Grenzwert, jede Grenze wird einmal aus der
+  absoluten Zeit gerundet. VIS Events ueberlappen nie (`visualizerEventAt` nimmt den ersten Treffer).
+- Mindestlaenge eines Schnitts 0,4 s, geprueft auf den gerundeten Frames.
+- Dichte pro Abschnitt: Intro ein Schnitt pro 4 Takte. Build-up erst 2 Takte, dann 1 Takt, in den letzten
+  15 Prozent jeden Beat. Breakdown 2 Takte. Drop jeden Takt, und jeden Beat solange die Energie
+  mindestens 0,75 ist. Outro bis zu 8 Takte. Unbekannt 2 Takte.
+- Kick und Bass werden nicht vermischt: der Planer mischt keine Stems.
+- Zufall nur ueber `seedFrom` und `rand01` (zustandslos, Seed 42). Kein `Math.random`, keine Uhr.
+- Nur Szenen-IDs aus `core/visualz/scene-catalog.ts`. Unbekannte IDs sind `INVALID_OPTIONS`.
+
+## Optionen (alle aenderbar, Standardwerte in `DEFAULT_AUTO_CUT_OPTIONS`)
+
+| Option | Standard | Bedeutung |
+| --- | --- | --- |
+| `sourceMode` | `auto` | `vis`: nur eingebaute VIS Szenen. `pool`: nur Medien aus dem Projekt (sonst `POOL_EMPTY`). `auto`: Medien auf V1, wenn brauchbare Video oder Bild Assets da sind, sonst VIS. |
+| `rounding` | `nearest` | Frame-Rundung jeder Grenze: `nearest` oder `ceil`. Martins Entscheidung dazu ist offen, beide sind getestet. |
+| `fps` | 30 | Frame-Raster der Schnitte. |
+| `minShotSec` | 0,4 | Mindestlaenge eines Schnitts. |
+| `dropBeatEnergyThreshold` | 0,75 | Ab dieser Energie schneidet der Drop jeden Beat. |
+| `introBars`, `buildupStartBars`, `buildupMidBars`, `breakdownBars`, `outroBars`, `unknownBars` | 4, 2, 1, 2, 8, 2 | Takte pro Schnitt. |
+| `buildupBeatFrom` | 0,85 | Ab diesem Fortschritt im Build-up wird jeden Beat geschnitten. |
+| `seed` | 42 | Seed der Szenen und Asset Wahl. |
+| `timelineOffsetMs` | 0 | Startzeit des Songs auf der Timeline (Beginn des A1 Clips). Verschiebt nur die ms Werte. |
+| `sceneIdsByLabel` | siehe Code | Szenenlisten pro Abschnittsart. |
+
+## Pool
+
+Brauchbar sind `video` und `image` Assets, die nicht fehlen. Audio Assets (auch der Song) werden ignoriert,
+fehlende Assets uebersprungen (Warnung `POOL_ASSET_MISSING`). Ein Video passt nur auf einen Schnitt, wenn es
+mindestens so lang ist, sonst springt VIS als Fueller ein (Warnung `VIS_FILLER`). Bilder passen auf jede
+Laenge. Das Startfenster im Video kommt aus dem Seed. Dasselbe Asset kommt nicht zweimal direkt hintereinander,
+wenn es eine Wahl gibt. Die Reihenfolge der Pool Liste ist egal (Sortierung nach ID).
+
+## Ausgabe
+
+`plan.shots[]` mit Abschnitt, Spur (`V1` oder `VIS`), Rasterzeit in Sekunden, Frames, ms (mit Offset),
+Energie und Quelle (`vis` mit `sceneId`, oder `video`/`image` mit `assetId`, `sourceInMs`, `sourceOutMs`).
+Dazu `sections[]`, `stats` und `warnings`.
+
+## Hinweis fuer PR-C
+
+Der Song muss auf A1 liegen, damit VIS den echten Analyser Vektor nutzt und nie den 120 BPM Metronom
+Fallback (`core/visualizer.ts`). Der Planer legt nichts auf die Timeline.
+
+## Echtlauf
+
+Mit `SBS_MIX_WAV` (Full Mix als WAV, ausserhalb des Repos, zum Beispiel
+`ffmpeg -i song.mp3 -ac 2 -ar 48000 /tmp/autocut-wav/mix.wav`) laeuft ein zusaetzlicher Test und gibt die
+Schnittzahl pro Abschnitt aus. Ohne die Datei wird er uebersprungen. Es liegt keine Audiodatei im Repo.
