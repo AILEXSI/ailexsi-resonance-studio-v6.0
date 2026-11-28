@@ -10,6 +10,7 @@ import {
   analyzeStemBuffer,
   mixToMono,
   MAX_DURATION_SEC,
+  readWavHeader,
   type AudioBufferLike,
   type StemBeatSlicerResult,
 } from "../../ai-video/stemBeatSlicer.ts";
@@ -53,6 +54,71 @@ export function durationOfBuffer(buffer: { duration?: number; length: number; sa
 
 export function assertStemDuration(buffer: { duration?: number; length: number; sampleRate: number }): void {
   if (durationOfBuffer(buffer) > MAX_DURATION_SEC) throw new Error(STEM_TOO_LONG_MESSAGE);
+}
+
+/** Compressed formats (mp3, ogg, m4a, flac, other): file size is no duration proxy, so a tighter cap. 48 MB. */
+export const MAX_COMPRESSED_FILE_BYTES = 48 * 1024 * 1024;
+/** Budget for all decoded stems together: sum(length * channels * 4 bytes) <= 1.5 GiB. */
+export const MAX_DECODED_BYTES_TOTAL = Math.round(1.5 * 1024 * 1024 * 1024);
+/** Leading bytes read from a file to sniff the container and read a WAV header. */
+export const HEADER_PROBE_BYTES = 1024 * 1024;
+/** Sample rate every stem is decoded at (see labAudio.LAB_DECODE_SAMPLE_RATE). */
+export const DECODE_RATE_FOR_ESTIMATE = 48000;
+
+export const COMPRESSED_TOO_LARGE_MESSAGE = "Komprimierte Datei ist zu gross (maximal 48 MB). WAV ist bis 256 MB erlaubt.";
+export const DECODED_BUDGET_MESSAGE = "Speicherbudget fuer dekodierte Stems (1,5 GB) waere ueberschritten. Dieser Stem wurde nicht geladen.";
+
+export type StemPreflight =
+  | { kind: "wav"; durationSec: number; decodedBytes: number }
+  | { kind: "compressed" };
+
+export function isWavHead(head: Uint8Array): boolean {
+  return (
+    head.length >= 12 &&
+    head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46 &&
+    head[8] === 0x57 && head[9] === 0x41 && head[10] === 0x56 && head[11] === 0x45
+  );
+}
+
+/**
+ * Check a file from its first bytes BEFORE any decode. WAV: header duration against
+ * MAX_DURATION_SEC (slicer constant) and estimated decoded size. Everything else is
+ * treated as compressed and capped by file size. Throws a German Error.
+ */
+export function preflightStemHead(head: Uint8Array, fileSize: number): StemPreflight {
+  if (isWavHead(head)) {
+    let info;
+    try {
+      info = readWavHeader(head, fileSize);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/duration exceeds/.test(msg)) throw new Error(STEM_TOO_LONG_MESSAGE);
+      throw new Error(`WAV Header ungueltig: ${msg}`);
+    }
+    const outFrames = Math.ceil(info.durationSec * DECODE_RATE_FOR_ESTIMATE);
+    return { kind: "wav", durationSec: info.durationSec, decodedBytes: outFrames * info.channels * 4 };
+  }
+  if (fileSize > MAX_COMPRESSED_FILE_BYTES) throw new Error(COMPRESSED_TOO_LARGE_MESSAGE);
+  return { kind: "compressed" };
+}
+
+export function decodedBytesOf(buffer: { length: number; numberOfChannels: number }): number {
+  return Math.max(0, buffer.length) * Math.max(1, buffer.numberOfChannels) * 4;
+}
+
+export function decodedBytesOfStems(stems: readonly LabStem[]): number {
+  let sum = 0;
+  for (const s of stems) if (s.status === "ready" && s.buffer) sum += decodedBytesOf(s.buffer);
+  return sum;
+}
+
+export function assertDecodedBudget(usedBytes: number, addBytes: number): void {
+  if (usedBytes + addBytes > MAX_DECODED_BYTES_TOTAL) throw new Error(DECODED_BUDGET_MESSAGE);
+}
+
+/** Same check from the caller's side: `addBytes` must fit into what is still left. */
+export function assertFitsRemaining(remainingBytes: number, addBytes: number): void {
+  if (addBytes > remainingBytes) throw new Error(DECODED_BUDGET_MESSAGE);
 }
 
 export interface StemImportPlan {

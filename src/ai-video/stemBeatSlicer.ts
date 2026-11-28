@@ -1122,6 +1122,89 @@ export async function decodeAndAnalyzeStem(
 // WAV parser (used by the CLI; no decoder dependency)
 // ---------------------------------------------------------------------------
 
+/** Header facts of a RIFF/WAVE file, read without touching the sample data. */
+export interface WavHeaderInfo {
+  format: number;
+  channels: number;
+  sampleRate: number;
+  bits: number;
+  frames: number;
+  durationSec: number;
+  dataOffset: number;
+  dataBytes: number;
+}
+
+/**
+ * Additive helper (parseWav is unchanged): validates the WAV header exactly like
+ * parseWav does (fmt chunk, format, channels, bits, sample rate, frame size,
+ * MAX_DURATION_SEC) but only needs the leading bytes of the file, so a caller can
+ * reject a too long WAV before allocating or decoding anything.
+ * `head` is a prefix of the file, `totalBytes` the full file size. Throws a clear
+ * Error when the header is invalid or does not end inside the prefix.
+ */
+export function readWavHeader(head: Uint8Array, totalBytes: number = head.length): WavHeaderInfo {
+  if (head == null || head.length < 12) throw new Error("not a RIFF/WAVE file");
+  const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  const tag = (o: number): string =>
+    o + 3 < head.length ? String.fromCharCode(head[o], head[o + 1], head[o + 2], head[o + 3]) : "";
+  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file");
+  let off = 12;
+  let fmt: { format: number; channels: number; sampleRate: number; bits: number } | null = null;
+  let data: { offset: number; size: number } | null = null;
+  while (off + 8 <= head.length && !data) {
+    const id = tag(off);
+    let size = dv.getUint32(off + 4, true);
+    const body = off + 8;
+    if (id === "fmt ") {
+      if (size < 16) throw new Error("fmt chunk too short");
+      if (body + 16 > head.length) throw new Error("truncated fmt chunk");
+      let format = dv.getUint16(body, true);
+      const channels = dv.getUint16(body + 2, true);
+      const sampleRate = dv.getUint32(body + 4, true);
+      const bits = dv.getUint16(body + 14, true);
+      if (format === 0xfffe) {
+        if (size < 26 || body + 26 > head.length) throw new Error("truncated extensible fmt chunk");
+        format = dv.getUint16(body + 24, true);
+      }
+      fmt = { format, channels, sampleRate, bits };
+    } else if (id === "data") {
+      if (size === 0xffffffff || body + size > totalBytes) size = totalBytes - body;
+      if (size < 0) throw new Error("invalid data chunk size");
+      data = { offset: body, size };
+      break;
+    }
+    const next = body + size + (size % 2);
+    if (next <= off) throw new Error("invalid chunk size");
+    off = next;
+  }
+  if (!fmt) throw new Error("missing fmt chunk in WAV header");
+  if (!data) throw new Error("WAV data chunk not found in header");
+  const { format, channels, sampleRate, bits } = fmt;
+  if (format !== 1 && format !== 3) throw new Error(`unsupported WAV format ${format}`);
+  if (!Number.isInteger(channels) || channels < 1 || channels > 32) {
+    throw new Error(`invalid channel count ${channels}`);
+  }
+  if (format === 3) {
+    if (bits !== 32) throw new Error(`IEEE float WAV must be 32 bit, got ${bits}`);
+  } else if (bits !== 16 && bits !== 24 && bits !== 32) {
+    throw new Error(`unsupported PCM bit depth ${bits}`);
+  }
+  if (!Number.isFinite(sampleRate) || sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE) {
+    throw new Error(`sample rate out of range: ${sampleRate}`);
+  }
+  const frameBytes = (bits / 8) * channels;
+  if (frameBytes <= 0 || data.size % frameBytes !== 0) {
+    throw new Error("data chunk size is not a multiple of the frame size");
+  }
+  const frames = data.size / frameBytes;
+  if (!Number.isInteger(frames) || frames < 0 || !Number.isSafeInteger(frames)) {
+    throw new Error("invalid frame count");
+  }
+  const durationSec = frames / sampleRate;
+  if (durationSec > MAX_DURATION_SEC) throw new Error(`duration exceeds ${MAX_DURATION_SEC} s`);
+  return { format, channels, sampleRate, bits, frames, durationSec, dataOffset: data.offset, dataBytes: data.size };
+}
+
 /**
  * Parse a RIFF/WAVE file into an AudioBuffer-like object.
  * Validates the fmt chunk (size, format, channels, bits, sampleRate) and the

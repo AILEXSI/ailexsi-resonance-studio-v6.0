@@ -93,6 +93,14 @@ Hauptthread war waehrend der Analyse hoechstens etwa 110 ms blockiert (Timer Ver
 und Nachrichtenuebergabe), im Hauptthread dagegen 6608 ms am Stueck. Das ist kein Browser Wert; die
 Messung im echten Browser bzw. der EXE ist ein Human Test.
 
+## Grenzen vor dem Dekodieren (Security Resthinweise R1 bis R3)
+
+- R1, WAV: Die Dauer wird aus dem Header gelesen, bevor irgendetwas dekodiert wird. Die erste MiB der Datei wird als Kopf gelesen, `readWavHeader` (additiver Export in `stemBeatSlicer.ts`, `parseWav` bleibt unveraendert) prueft Format, Bit Tiefe, Kanaele, Rate und Frame Groesse wie `parseWav`. Ist die Dauer groesser als 1200 s, wird die Datei abgelehnt, ohne dass Samples gelesen oder dekodiert werden. Streaming WAVs mit Groesse 0xFFFFFFFF werden ueber die echte Dateigroesse begrenzt. Ein kaputter Header lehnt den Stem ab (fail closed).
+- R1, komprimiert (MP3, OGG, M4A und alles ohne RIFF/WAVE Kennung): eigene Obergrenze von 48 MB pro Datei. WAV bleibt bis 256 MB erlaubt. Erkannt wird am Inhalt, nicht am Dateinamen.
+- R2: Summe aller fertigen Stems `length * Kanaele * 4` darf 1,5 GB nicht ueberschreiten. Fuer WAV wird vor dem Dekodieren geschaetzt (48 kHz), nach dem Dekodieren zaehlt der echte Puffer. Der Stem, der das Budget sprengen wuerde, wird mit deutscher Meldung abgelehnt und sein Puffer verworfen, bereits geladene Stems bleiben. Entfernen eines Stems gibt Budget frei.
+- R3: Stems, die vor dem Dekodieren aus der Liste entfernt wurden, werden nicht mehr dekodiert. Wird ein Stem waehrend des Dekodierens entfernt, wird der Puffer sofort verworfen. Die Quelle der Wahrheit ist `stemsRef`, das synchron ueber `commitStems` aktualisiert wird.
+- Bekannt, nicht geaendert: Escape schliesst das Labor auch aus Eingabefeldern darin (es gibt dort keine inneren Dialoge).
+
 ## Dateien
 
 | Datei | Inhalt |

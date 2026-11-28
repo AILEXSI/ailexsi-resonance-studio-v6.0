@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../src/app/App";
 import { BeatSlicerLab } from "../../src/ui/beat-slicer-lab/BeatSlicerLab";
 import {
+  DECODED_BUDGET_MESSAGE,
   MAX_DURATION_SEC,
+  MAX_DECODED_BYTES_TOTAL,
   MAX_STEM_FILE_BYTES,
   STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_TOO_LONG_MESSAGE,
@@ -395,6 +397,69 @@ describe("BeatSlicerLab component", () => {
     act(() => root!.unmount());
     root = undefined;
     expect(workers.workers[0].terminated).toBe(true);
+  });
+
+  it("R2: the stem that would exceed the 1.5 GB total decoded budget is rejected, earlier stems stay, freeing space allows a new one", async () => {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    // Fake 880 MB buffers (110M frames x 2 ch x 4 B at 192 kHz = 573 s). Nothing is allocated.
+    const big = {
+      sampleRate: 192000,
+      numberOfChannels: 2,
+      length: 110_000_000,
+      duration: 110_000_000 / 192000,
+      getChannelData: () => new Float32Array(1),
+    };
+    const seen: (number | undefined)[] = [];
+    const decode = vi.fn(async (_f: File, opts?: { remainingBytes?: number }) => {
+      seen.push(opts?.remainingBytes);
+      return big;
+    });
+    await act(async () => {
+      root!.render(<BeatSlicerLab open decode={decode} />);
+    });
+    const input = host.querySelector<HTMLInputElement>('[data-testid="beat-lab-input"]')!;
+    await act(async () => setInputFiles(input, [fileWithSize("a.wav", 16), fileWithSize("b.wav", 16)]));
+    await flush();
+    const row = (n: string) => [...host!.querySelectorAll('[data-testid="beat-lab-stem"]')].find((r) => r.textContent?.includes(n))!;
+    expect(row("a.wav").textContent).toContain("192000 Hz");
+    expect(row("b.wav").textContent).toContain(DECODED_BUDGET_MESSAGE);
+    expect(seen[0]).toBe(MAX_DECODED_BYTES_TOTAL);
+    expect(seen[1]).toBe(MAX_DECODED_BYTES_TOTAL - 880_000_000);
+    // Free the first stem: the next import fits again.
+    await act(async () => (row("a.wav").querySelector("button") as HTMLButtonElement).click());
+    await act(async () => setInputFiles(input, [fileWithSize("c.wav", 16)]));
+    await flush();
+    expect(row("c.wav").textContent).toContain("192000 Hz");
+  });
+
+  it("R3: a stem removed while it waits in the decode queue is never decoded", async () => {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const names: string[] = [];
+    const decode = vi.fn(async (f: File) => {
+      names.push((f as unknown as { name: string }).name);
+      if (names.length === 1) await gate;
+      return kick;
+    });
+    await act(async () => {
+      root!.render(<BeatSlicerLab open decode={decode} />);
+    });
+    const input = host.querySelector<HTMLInputElement>('[data-testid="beat-lab-input"]')!;
+    await act(async () => setInputFiles(input, [fileWithSize("first.wav", 16), fileWithSize("second.wav", 16), fileWithSize("third.wav", 16)]));
+    await flush();
+    expect(names).toEqual(["first.wav"]);
+    const row = (n: string) => [...host!.querySelectorAll('[data-testid="beat-lab-stem"]')].find((r) => r.textContent?.includes(n))!;
+    await act(async () => (row("second.wav").querySelector("button") as HTMLButtonElement).click());
+    release();
+    await flush();
+    expect(names).toEqual(["first.wav", "third.wav"]);
+    expect(host.textContent).not.toContain("second.wav");
+    expect(row("third.wav").textContent).toContain("Hz");
   });
 
   it("renders nothing when closed", async () => {

@@ -13,12 +13,16 @@ import {
   DEFAULT_LAB_PROFILE,
   LAB_PROFILES,
   MAX_BASS_OFFSET_MS,
+  MAX_DECODED_BYTES_TOTAL,
   MAX_STEM_FILE_BYTES,
   STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_ROLES,
   STEM_ROLE_LABELS,
   STEM_TOO_MANY_MESSAGE,
+  assertFitsRemaining,
   assertStemDuration,
+  decodedBytesOf,
+  decodedBytesOfStems,
   buildClickEvents,
   buildDisplayMarkers,
   buildSceneRows,
@@ -103,9 +107,14 @@ function BeatSlicerLabBody({
   const clientRef = useRef<AnalysisClient | null>(null);
   const runIdRef = useRef(0);
   const stemsRef = useRef<LabStem[]>([]);
+  /** Synchronous source of truth for the stem list; state mirrors it for rendering. */
+  const commitStems = useCallback((fn: (cur: LabStem[]) => LabStem[]) => {
+    const next = fn(stemsRef.current);
+    stemsRef.current = next;
+    setStems(next);
+  }, []);
   const decodeChainRef = useRef(Promise.resolve());
 
-  stemsRef.current = stems;
   const validation = useMemo(() => validateStems(stems), [stems]);
   const drums = validation.drums;
 
@@ -167,35 +176,33 @@ function BeatSlicerLabBody({
         }
       }
       if (added.length === 0) return;
-      const next = [...stemsRef.current, ...added];
-      stemsRef.current = next;
-      setStems(next);
+      commitStems((cur) => [...cur, ...added]);
       if (toDecode.length === 0) return;
       decodeChainRef.current = decodeChainRef.current.then(async () => {
         for (const item of toDecode) {
+          // R3: a stem removed while it waited in the queue is never decoded.
+          if (!stemsRef.current.some((x) => x.id === item.id)) continue;
           try {
-            const buffer = await decode(item.file);
+            const remaining = MAX_DECODED_BYTES_TOTAL - decodedBytesOfStems(stemsRef.current);
+            const buffer = await decode(item.file, { remainingBytes: remaining });
+            if (!stemsRef.current.some((x) => x.id === item.id)) continue; // removed during decode: drop the buffer
             assertStemDuration(buffer);
-            setStems((s) => {
-              const updated = s.map((x) => (x.id === item.id ? { ...x, status: "ready" as const, buffer, error: null } : x));
-              stemsRef.current = updated;
-              return updated;
-            });
+            // R2: total decoded budget, authoritative check on the real buffer.
+            assertFitsRemaining(MAX_DECODED_BYTES_TOTAL - decodedBytesOfStems(stemsRef.current), decodedBytesOf(buffer));
+            commitStems((cur) => cur.map((x) => (x.id === item.id ? { ...x, status: "ready" as const, buffer, error: null } : x)));
           } catch (err: unknown) {
-            setStems((s) => {
-              const updated = s.map((x) =>
+            commitStems((cur) =>
+              cur.map((x) =>
                 x.id === item.id
                   ? { ...x, status: "error" as const, buffer: null, error: err instanceof Error ? err.message : String(err) }
                   : x,
-              );
-              stemsRef.current = updated;
-              return updated;
-            });
+              ),
+            );
           }
         }
       });
     },
-    [decode],
+    [decode, commitStems],
   );
 
   const stopPlayback = useCallback(() => {
@@ -262,8 +269,8 @@ function BeatSlicerLabBody({
   const setRole = (id: string, role: StemRole) => {
     stopPlayback();
     cacheRef.current.clear();
-    setStems((s) =>
-      s.map((x) => {
+    commitStems((cur) =>
+      cur.map((x) => {
         if (x.id === id) return { ...x, role };
         if (role === "drums" && x.role === "drums") return { ...x, role: "other" as const };
         return x;
@@ -272,13 +279,13 @@ function BeatSlicerLabBody({
   };
   const removeStem = (id: string) => {
     stopPlayback();
-    setStems((s) => s.filter((x) => x.id !== id));
+    commitStems((cur) => cur.filter((x) => x.id !== id));
     if (drums?.id === id) {
       cacheRef.current.clear();
       setResult(null);
     }
   };
-  const toggleMix = (id: string) => setStems((s) => s.map((x) => (x.id === id ? { ...x, inMix: !x.inMix } : x)));
+  const toggleMix = (id: string) => commitStems((cur) => cur.map((x) => (x.id === id ? { ...x, inMix: !x.inMix } : x)));
 
   const changeProfile = (pid: string) => {
     setProfileId(pid);

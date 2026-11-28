@@ -9,8 +9,12 @@
 
 import type { AudioBufferLike } from "../../ai-video/stemBeatSlicer.ts";
 import {
+  HEADER_PROBE_BYTES,
+  assertFitsRemaining,
   assertStemDuration,
   assertStemFileSize,
+  decodedBytesOf,
+  preflightStemHead,
   synthClick,
   type ClickKind,
   type ScheduledClick,
@@ -18,26 +22,33 @@ import {
 
 export const LAB_DECODE_SAMPLE_RATE = 48000;
 
-export type StemDecoder = (file: File) => Promise<AudioBufferLike>;
+export interface DecodeOptions {
+  /** Decoded bytes still available in the total stem budget (MAX_DECODED_BYTES_TOTAL minus loaded stems). */
+  remainingBytes?: number;
+}
+
+export type StemDecoder = (file: File, opts?: DecodeOptions) => Promise<AudioBufferLike>;
 
 type OfflineCtor = new (channels: number, length: number, sampleRate: number) => {
   decodeAudioData(data: ArrayBuffer): Promise<AudioBuffer>;
 };
 
-export const decodeStemFile: StemDecoder = async (file) => {
+export const decodeStemFile: StemDecoder = async (file, opts) => {
   assertStemFileSize(file.size);
   const g = globalThis as unknown as { OfflineAudioContext?: OfflineCtor; webkitOfflineAudioContext?: OfflineCtor };
   const Ctor = g.OfflineAudioContext ?? g.webkitOfflineAudioContext;
   if (!Ctor) throw new Error("Web Audio ist in dieser Umgebung nicht verfuegbar.");
+  // Pre decode checks from the first bytes only: WAV header duration, compressed size cap.
+  const head = new Uint8Array(await file.slice(0, Math.min(file.size, HEADER_PROBE_BYTES)).arrayBuffer());
+  const pre = preflightStemHead(head, file.size);
+  const remaining = opts?.remainingBytes;
+  if (remaining !== undefined && pre.kind === "wav") assertFitsRemaining(remaining, pre.decodedBytes);
   const data = await file.arrayBuffer();
   const ctx = new Ctor(2, 1, LAB_DECODE_SAMPLE_RATE);
   const buffer = await ctx.decodeAudioData(data);
-  try {
-    assertStemDuration(buffer);
-  } catch (err) {
-    // Drop the decoded buffer: do not return it so the caller cannot retain it.
-    throw err;
-  }
+  // Post decode checks (authoritative for compressed formats). Throwing drops the buffer.
+  assertStemDuration(buffer);
+  if (remaining !== undefined) assertFitsRemaining(remaining, decodedBytesOf(buffer));
   return buffer;
 };
 

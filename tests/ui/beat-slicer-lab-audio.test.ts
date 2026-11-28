@@ -8,6 +8,7 @@ function fileWithSize(name: string, size: number, arrayBuffer?: () => Promise<Ar
     name,
     size,
     type: "audio/wav",
+    slice: () => ({ arrayBuffer: async () => new ArrayBuffer(0) }),
     arrayBuffer: arrayBuffer ?? vi.fn(async () => new ArrayBuffer(0)),
   } as unknown as File;
 }
