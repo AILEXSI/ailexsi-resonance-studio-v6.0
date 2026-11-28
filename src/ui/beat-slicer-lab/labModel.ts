@@ -15,14 +15,21 @@ import {
   type StemBeatSlicerResult,
 } from "../../ai-video/stemBeatSlicer.ts";
 import { lowerBound } from "../../ai-video/stemBeatDsp.ts";
+import { adaptScenesToFrameEngine } from "../../ai-video/frameEngineAdapter.ts";
+import { detectSections, type Section, type StemSectionsResult } from "../../ai-video/stemSections.ts";
 
 // ---------------------------------------------------------------------------
 // Stems and roles
 // ---------------------------------------------------------------------------
 
-export type StemRole = "drums" | "bass" | "vocals" | "music" | "other";
+/**
+ * "mix" is the finished song (default source, no stems needed). The other roles are
+ * optional stems: a drums stem is preferred for the slicer when present.
+ */
+export type StemRole = "mix" | "drums" | "bass" | "vocals" | "music" | "other";
 
 export const STEM_ROLE_LABELS: Readonly<Record<StemRole, string>> = Object.freeze({
+  mix: "Song (Mix)",
   drums: "Drums",
   bass: "Bass",
   vocals: "Gesang",
@@ -30,7 +37,7 @@ export const STEM_ROLE_LABELS: Readonly<Record<StemRole, string>> = Object.freez
   other: "Sonstiges",
 });
 
-export const STEM_ROLES: readonly StemRole[] = ["drums", "bass", "vocals", "music", "other"];
+export const STEM_ROLES: readonly StemRole[] = ["mix", "drums", "bass", "vocals", "music", "other"];
 
 /** Compressed file size cap (checked before arrayBuffer / decode). 256 MB. */
 export const MAX_STEM_FILE_BYTES = 256 * 1024 * 1024;
@@ -189,57 +196,125 @@ export interface LabStem {
   inMix: boolean;
 }
 
-/** Role guess from the file name (Suno stems usually carry "(Drums)", "(Bass)" ...). */
-export function guessStemRole(fileName: string): StemRole {
-  const n = fileName.toLowerCase();
-  if (/(drum|kick|perc|schlagzeug|beat)/.test(n)) return "drums";
-  if (/bass/.test(n)) return "bass";
-  if (/(vocal|vox|voice|gesang|stimme)/.test(n)) return "vocals";
-  if (/(instrument|music|musik|melod|synth|keys|guitar|gitarre|piano)/.test(n)) return "music";
-  return "other";
+/**
+ * Role words are matched as whole words only. Any Unicode letter (`\p{L}`) forms
+ * a word, so `Äbeat` or `beatÜ` is one word and not "beat". `_`, `-`, `.`,
+ * digits and any other non-letter (spaces, parentheses) are separators. So
+ * `perc_loop`, `Beat-01`, `kick_02`, `vocals.wav` and `Percussion` still match,
+ * but `PERCEPTION`, `Kickstarter`, `Mother`, `Melody` and `heartbeat` do not.
+ * `SongDrums.wav` stays a song: there is no separator between the two words
+ * (by design; use `Song_Drums` or `Song (Drums)` for a drums stem).
+ *
+ * A title that contains a role word as its own word is classified as that stem
+ * (`Beat It` -> drums, `Voice of Reason` -> vocals). The role can be changed
+ * in the lab dropdown. A name that matches no stem keyword is a finished song
+ * (role "mix", the default source).
+ */
+const ROLE_SEP = String.raw`[^\p{L}]`;
+
+export function hasRoleWord(fileName: string, words: readonly string[]): boolean {
+  const parts = words.map((w) => w.toLowerCase()).filter((w) => w.length > 0 && /^[a-z]+$/.test(w));
+  if (parts.length === 0) return false;
+  // `u`: Unicode property escapes. `i`: case-insensitive (word lists stay ASCII).
+  return new RegExp(`(^|${ROLE_SEP})(${parts.join("|")})(${ROLE_SEP}|$)`, "ui").test(fileName);
 }
 
-export type StemValidationCode = "OK" | "NO_STEMS" | "NO_DRUMS" | "MULTIPLE_DRUMS" | "DRUMS_NOT_READY";
+const DRUMS_ROLE_WORDS = ["drums", "drum", "kick", "schlagzeug", "percussion", "perc", "beats", "beat"] as const;
+const BASS_ROLE_WORDS = ["bass"] as const;
+const VOCALS_ROLE_WORDS = ["vocals", "vocal", "voices", "voice", "vox", "gesang", "stimmen", "stimme"] as const;
+const MUSIC_ROLE_WORDS = ["instrumental", "instrument", "music", "musik", "synth", "keys", "guitar", "gitarre", "piano"] as const;
+const OTHER_ROLE_WORDS = ["others", "other", "sonstiges", "sonstige", "sonstig"] as const;
+
+export function guessStemRole(fileName: string): StemRole {
+  if (hasRoleWord(fileName, DRUMS_ROLE_WORDS)) return "drums";
+  if (hasRoleWord(fileName, BASS_ROLE_WORDS)) return "bass";
+  if (hasRoleWord(fileName, VOCALS_ROLE_WORDS)) return "vocals";
+  if (hasRoleWord(fileName, MUSIC_ROLE_WORDS)) return "music";
+  if (hasRoleWord(fileName, OTHER_ROLE_WORDS)) return "other";
+  return "mix";
+}
+
+/**
+ * Role for a newly imported file. Only one file can be the song: when a song is already
+ * in the list (or earlier in the same batch), a further unmatched name becomes "other".
+ */
+export function roleForImport(fileName: string, taken: readonly StemRole[]): StemRole {
+  const guess = guessStemRole(fileName);
+  return guess === "mix" && taken.includes("mix") ? "other" : guess;
+}
+
+export type StemValidationCode =
+  | "OK"
+  | "NO_STEMS"
+  | "NO_SOURCE"
+  | "MULTIPLE_DRUMS"
+  | "MULTIPLE_MIX"
+  | "DRUMS_NOT_READY"
+  | "MIX_NOT_READY";
+
+export type AnalysisSourceKind = "drums" | "mix";
 
 export interface StemValidation {
   ok: boolean;
   code: StemValidationCode;
   message: string;
+  /** The drums stem when it is the analysis source, else null (kept for existing callers). */
   drums: LabStem | null;
+  /** The ready stem the slicer runs on: drums when present, else the song (mix). */
+  source: LabStem | null;
+  sourceKind: AnalysisSourceKind | null;
 }
 
-/** Exactly one decoded stem with role "drums" is required for the analysis. */
+const NOT_OK: Pick<StemValidation, "drums" | "source" | "sourceKind"> = { drums: null, source: null, sourceKind: null };
+
+/**
+ * Source rule (full mix is the default, stems are additive): the slicer runs on the
+ * drums stem when exactly one is loaded (more accurate grid), otherwise on the single
+ * song (mix). A drums stem that is still decoding or failed blocks the run (fail
+ * closed), the song is never silently used instead.
+ */
 export function validateStems(stems: readonly LabStem[]): StemValidation {
   if (stems.length === 0) {
-    return { ok: false, code: "NO_STEMS", message: "Noch kein Stem importiert.", drums: null };
+    return { ok: false, code: "NO_STEMS", message: "Noch keine Datei importiert.", ...NOT_OK };
   }
   const drums = stems.filter((s) => s.role === "drums");
-  if (drums.length === 0) {
-    return {
-      ok: false,
-      code: "NO_DRUMS",
-      message: "Drums Stem fehlt. Bitte einen Stem als Drums markieren.",
-      drums: null,
-    };
-  }
+  const mixes = stems.filter((s) => s.role === "mix");
   if (drums.length > 1) {
+    return { ok: false, code: "MULTIPLE_DRUMS", message: "Mehrere Stems sind als Drums markiert. Bitte genau einen waehlen.", ...NOT_OK };
+  }
+  if (mixes.length > 1) {
+    return { ok: false, code: "MULTIPLE_MIX", message: "Mehrere Dateien sind als Song markiert. Bitte genau eine waehlen.", ...NOT_OK };
+  }
+  if (drums.length === 0 && mixes.length === 0) {
     return {
       ok: false,
-      code: "MULTIPLE_DRUMS",
-      message: "Mehrere Stems sind als Drums markiert. Bitte genau einen waehlen.",
-      drums: null,
+      code: "NO_SOURCE",
+      message: "Kein Song und kein Drums Stem. Bitte eine Datei als Song (Mix) oder Drums markieren.",
+      ...NOT_OK,
     };
   }
-  const d = drums[0];
-  if (d.status !== "ready" || !d.buffer) {
+  if (drums.length === 1) {
+    const d = drums[0];
+    if (d.status !== "ready" || !d.buffer) {
+      return {
+        ok: false,
+        code: "DRUMS_NOT_READY",
+        message: d.status === "error" ? `Drums Stem konnte nicht dekodiert werden: ${d.error ?? "unbekannt"}` : "Drums Stem wird noch dekodiert.",
+        ...NOT_OK,
+      };
+    }
+    return { ok: true, code: "OK", message: "Bereit zur Analyse (Drums Stem).", drums: d, source: d, sourceKind: "drums" };
+  }
+  const m = mixes[0];
+  if (m.status !== "ready" || !m.buffer) {
     return {
       ok: false,
-      code: "DRUMS_NOT_READY",
-      message: d.status === "error" ? `Drums Stem konnte nicht dekodiert werden: ${d.error ?? "unbekannt"}` : "Drums Stem wird noch dekodiert.",
-      drums: null,
+      code: "MIX_NOT_READY",
+      message: m.status === "error" ? `Song konnte nicht dekodiert werden: ${m.error ?? "unbekannt"}` : "Song wird noch dekodiert.",
+      ...NOT_OK,
     };
   }
-  return { ok: true, code: "OK", message: "Bereit zur Analyse.", drums: d };
+  return { ok: true, code: "OK", message: "Bereit zur Analyse (Song ohne Stems).", drums: null, source: m, sourceKind: "mix" };
 }
 
 // ---------------------------------------------------------------------------
@@ -529,4 +604,73 @@ export function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = sec - m * 60;
   return `${m}:${s.toFixed(3).padStart(6, "0")}`;
+}
+
+// ---------------------------------------------------------------------------
+// Sections and Frame Engine plan (main thread, after the slicer result)
+// ---------------------------------------------------------------------------
+
+/** Timeline fps used for the Frame Engine plan shown in the lab (exporter default family). */
+export const LAB_PLAN_FPS = 24;
+
+export interface LabDerived {
+  /** Which audio drove the sections: the drums stem or the song (mix). */
+  sourceKind: AnalysisSourceKind;
+  sections: StemSectionsResult | null;
+  /** German, user facing; set when sections could not be computed or are not OK. */
+  sectionsNote: string | null;
+  sectionRows: Section[];
+  /** Scene count of the adapted Frame Engine plan, null when the adapter failed. */
+  frameSceneCount: number | null;
+  frameNote: string | null;
+}
+
+const SECTIONS_NOTES: Readonly<Record<string, string>> = Object.freeze({
+  NO_BARS: "Keine Abschnitte: zu wenige Downbeats.",
+  TOO_SHORT: "Keine Abschnitte: Stueck zu kurz fuer die Abschnittserkennung (mindestens 16 Takte).",
+  INVALID_INPUT: "Keine Abschnitte: Audio ungueltig.",
+  RESULT_NOT_OK: "Keine Abschnitte: Analyse nicht OK.",
+});
+
+/**
+ * Runs section detection and the Frame Engine adapter on an OK slicer result. The
+ * analysis source is the drums stem when present, otherwise the song (mix): only that
+ * one buffer is passed on the main thread (extra stems would cost seconds of onset
+ * analysis each). Never throws. The mono copy is reserved against the decoded budget.
+ */
+/** True only when the shown slicer result was computed for this stem id (H1: no stale derive). */
+export function resultMatchesSource(resultSourceId: string | null | undefined, sourceId: string | null | undefined): boolean {
+  return typeof resultSourceId === "string" && resultSourceId.length > 0 && resultSourceId === sourceId;
+}
+
+export function deriveSectionsAndPlan(
+  result: StemBeatSlicerResult,
+  source: { kind: AnalysisSourceKind; buffer: AudioBufferLike },
+  usedByStems = 0,
+): LabDerived {
+  const out: LabDerived = { sourceKind: source.kind, sections: null, sectionsNote: null, sectionRows: [], frameSceneCount: null, frameNote: null };
+  if (result.status === "OK") {
+    const bytes = Math.max(0, source.buffer.length) * 4;
+    let reserved = false;
+    try {
+      reserveAnalysisCopy(bytes, usedByStems);
+      reserved = true;
+      const audio = { samples: mixToMono(source.buffer), sampleRate: source.buffer.sampleRate };
+      const sections = detectSections(result, source.kind === "drums" ? { drums: audio } : { mix: audio });
+      out.sections = sections;
+      if (sections.status === "OK") out.sectionRows = sections.sections;
+      else out.sectionsNote = SECTIONS_NOTES[sections.status] ?? `Keine Abschnitte: ${sections.status}`;
+    } catch (err) {
+      out.sectionsNote = `Abschnitte nicht berechnet: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (reserved) releaseAnalysisCopy(bytes);
+    }
+    const plan = adaptScenesToFrameEngine(result, { outputFps: LAB_PLAN_FPS });
+    if (plan.ok) out.frameSceneCount = plan.plan.scenes.length;
+    else out.frameNote = `Frame Engine Plan nicht moeglich: ${plan.error.code}`;
+  } else {
+    out.sectionsNote = SECTIONS_NOTES.RESULT_NOT_OK;
+    out.frameNote = "Frame Engine Plan nicht moeglich: Analyse nicht OK.";
+  }
+  return out;
 }

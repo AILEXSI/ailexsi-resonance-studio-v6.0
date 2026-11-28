@@ -1,9 +1,12 @@
 /**
  * Beat-Slicer Lab: isolated test page for the StemBeatSlicer (PR #26).
  *
- * Opens as an overlay from the toolbar. Stems are loaded with a browser file
- * input and decoded in the webview (Web Audio). Nothing is persisted into the
- * project, no Tauri commands, no clip management.
+ * Opens as an overlay from the toolbar. A finished song (MP3 or WAV, no stems
+ * needed) or stems are loaded with a browser file input and decoded in the
+ * webview (Web Audio). Analysis source: the drums stem when one is loaded, else
+ * the song (mix). After the analysis, sections and the Frame Engine plan are
+ * derived on the main thread. Nothing is persisted into the project, no Tauri
+ * commands, no clip management.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -14,6 +17,7 @@ import {
   LAB_PROFILES,
   MAX_BASS_OFFSET_MS,
   MAX_STEM_FILE_BYTES,
+  LAB_PLAN_FPS,
   STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_ROLES,
   STEM_ROLE_LABELS,
@@ -22,19 +26,22 @@ import {
   assertStemDuration,
   decodedBytesOf,
   decodedBytesOfStems,
+  deriveSectionsAndPlan,
   remainingDecodedBytes,
+  resultMatchesSource,
   buildClickEvents,
   buildDisplayMarkers,
   buildSceneRows,
   computeWaveformPeaks,
   createAnalysisCache,
   formatTime,
-  guessStemRole,
+  roleForImport,
   planStemImport,
   rangeInView,
   scheduleClicks,
   validateStems,
   viewWindow,
+  type LabDerived,
   type LabStem,
   type MarkerMode,
   type StemRole,
@@ -62,6 +69,12 @@ export interface BeatSlicerLabProps {
    * main thread fallback: without a Worker the analysis shows an error.
    */
   createWorker?: CreateAnalysisWorker;
+  /**
+   * Injectable for tests; default runs detectSections + the Frame Engine adapter
+   * on the main thread. The lab only calls this when the shown result belongs
+   * to the current analysis source (no stale derive after a role or import change).
+   */
+  derive?: typeof deriveSectionsAndPlan;
 }
 
 const WAVE_BINS = 1200;
@@ -77,9 +90,17 @@ const VIEW_SPANS: readonly { id: string; label: string; span: number | null }[] 
 
 let stemSeq = 0;
 
-export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, createWorker }: BeatSlicerLabProps) {
+export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, createWorker, derive = deriveSectionsAndPlan }: BeatSlicerLabProps) {
   if (!open) return null;
-  return <BeatSlicerLabBody onClose={onClose} decode={decode} audioContextFactory={audioContextFactory} createWorker={createWorker} />;
+  return (
+    <BeatSlicerLabBody
+      onClose={onClose}
+      decode={decode}
+      audioContextFactory={audioContextFactory}
+      createWorker={createWorker}
+      derive={derive}
+    />
+  );
 }
 
 function BeatSlicerLabBody({
@@ -87,10 +108,13 @@ function BeatSlicerLabBody({
   decode,
   audioContextFactory,
   createWorker,
-}: Omit<BeatSlicerLabProps, "open"> & { decode: StemDecoder }) {
+  derive = deriveSectionsAndPlan,
+}: Omit<BeatSlicerLabProps, "open"> & { decode: StemDecoder; derive: typeof deriveSectionsAndPlan }) {
   const [stems, setStems] = useState<LabStem[]>([]);
   const [profileId, setProfileId] = useState(DEFAULT_LAB_PROFILE);
   const [result, setResult] = useState<StemBeatSlicerResult | null>(null);
+  /** Stem id the current `result` was computed for. Derive only when this matches the source. */
+  const [resultSourceId, setResultSourceId] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [mode, setMode] = useState<MarkerMode>("transient");
@@ -114,9 +138,34 @@ function BeatSlicerLabBody({
     setStems(next);
   }, []);
   const decodeChainRef = useRef(Promise.resolve());
+  const resultSourceIdRef = useRef<string | null>(null);
+  const showResult = useCallback((r: StemBeatSlicerResult | null, stemId: string | null) => {
+    const id = r && stemId ? stemId : null;
+    resultSourceIdRef.current = id;
+    setResult(r);
+    setResultSourceId(id);
+  }, []);
+  const dropShownAnalysis = useCallback(() => {
+    resultSourceIdRef.current = null;
+    setResult(null);
+    setResultSourceId(null);
+    setAnalyzing(false);
+    setAnalysisError(null);
+    runIdRef.current += 1;
+    clientRef.current?.cancel();
+  }, []);
+  /** If the analysis source id would change, drop the shown result in the same turn (H1). */
+  const dropIfSourceChanges = useCallback((next: LabStem[]) => {
+    const nextId = validateStems(next).source?.id ?? null;
+    const shownId = resultSourceIdRef.current;
+    const currentId = validateStems(stemsRef.current).source?.id ?? null;
+    if (nextId !== currentId || (shownId !== null && nextId !== shownId)) dropShownAnalysis();
+  }, [dropShownAnalysis]);
 
   const validation = useMemo(() => validateStems(stems), [stems]);
-  const drums = validation.drums;
+  /** Analysis source: the drums stem when loaded (preferred), else the song (mix). */
+  const source = validation.source;
+  const sourceKind = validation.sourceKind;
 
   useEffect(() => {
     return () => {
@@ -136,6 +185,12 @@ function BeatSlicerLabBody({
       const plan = planStemImport(stemsRef.current.length, list);
       setStemLimitWarning(plan.overflow.length > 0 ? STEM_TOO_MANY_MESSAGE : null);
       const added: LabStem[] = [];
+      const taken: StemRole[] = stemsRef.current.map((x) => x.role);
+      const roleFor = (name: string): StemRole => {
+        const r = roleForImport(name, taken);
+        taken.push(r);
+        return r;
+      };
       const toDecode: { id: string; file: File }[] = [];
       for (const f of plan.accepted) {
         const id = `stem-${++stemSeq}`;
@@ -143,7 +198,7 @@ function BeatSlicerLabBody({
           added.push({
             id,
             name: f.name,
-            role: guessStemRole(f.name),
+            role: roleFor(f.name),
             status: "error",
             buffer: null,
             error: STEM_FILE_TOO_LARGE_MESSAGE,
@@ -153,7 +208,7 @@ function BeatSlicerLabBody({
           added.push({
             id,
             name: f.name,
-            role: guessStemRole(f.name),
+            role: roleFor(f.name),
             status: "decoding",
             buffer: null,
             error: null,
@@ -167,7 +222,7 @@ function BeatSlicerLabBody({
           added.push({
             id: `stem-${++stemSeq}`,
             name: f.name,
-            role: guessStemRole(f.name),
+            role: roleFor(f.name),
             status: "error",
             buffer: null,
             error: STEM_TOO_MANY_MESSAGE,
@@ -176,6 +231,7 @@ function BeatSlicerLabBody({
         }
       }
       if (added.length === 0) return;
+      dropIfSourceChanges([...stemsRef.current, ...added]);
       commitStems((cur) => [...cur, ...added]);
       if (toDecode.length === 0) return;
       decodeChainRef.current = decodeChainRef.current.then(async () => {
@@ -189,7 +245,11 @@ function BeatSlicerLabBody({
             assertStemDuration(buffer);
             // R2: total decoded budget, authoritative check on the real buffer.
             assertFitsRemaining(remainingDecodedBytes(stemsRef.current), decodedBytesOf(buffer));
-            commitStems((cur) => cur.map((x) => (x.id === item.id ? { ...x, status: "ready" as const, buffer, error: null } : x)));
+            commitStems((cur) => {
+              const next = cur.map((x) => (x.id === item.id ? { ...x, status: "ready" as const, buffer, error: null } : x));
+              dropIfSourceChanges(next);
+              return next;
+            });
           } catch (err: unknown) {
             commitStems((cur) =>
               cur.map((x) =>
@@ -202,7 +262,7 @@ function BeatSlicerLabBody({
         }
       });
     },
-    [decode, commitStems],
+    [decode, commitStems, dropIfSourceChanges],
   );
 
   const stopPlayback = useCallback(() => {
@@ -212,41 +272,41 @@ function BeatSlicerLabBody({
 
   const analyze = useCallback(
     (pid: string) => {
-      if (!drums || !drums.buffer) return;
-      const cached = cacheRef.current.get(drums.id, pid);
+      if (!source || !source.buffer) return;
+      const cached = cacheRef.current.get(source.id, pid);
       if (cached) {
         // A cached result also supersedes a run that is still in flight.
         runIdRef.current += 1;
         clientRef.current?.cancel();
         setAnalyzing(false);
-        setResult(cached);
+        showResult(cached, source.id);
         setAnalysisError(null);
         return;
       }
       const runId = ++runIdRef.current;
-      const stemId = drums.id;
+      const stemId = source.id;
       setAnalyzing(true);
       setAnalysisError(null);
       if (!clientRef.current) clientRef.current = createAnalysisClient(createWorker);
-      clientRef.current.run(drums.buffer, pid, decodedBytesOfStems(stemsRef.current)).then(
+      clientRef.current.run(source.buffer, pid, decodedBytesOfStems(stemsRef.current)).then(
         (r) => {
-          // Stale run (newer analysis, drums change, close): never shown, never cached.
+          // Stale run (newer analysis, source change, close): never shown, never cached.
           if (runIdRef.current !== runId) return;
           cacheRef.current.set(stemId, pid, r);
-          setResult(r);
+          showResult(r, stemId);
           setAnalyzing(false);
         },
         (err: unknown) => {
           if (runIdRef.current !== runId) return;
           if (err instanceof AnalysisError && (err.code === "CANCELLED" || err.code === "DISPOSED")) return;
           // Fail closed: typed German error, no partial result.
-          setResult(null);
+          showResult(null, null);
           setAnalysisError(err instanceof Error ? err.message : String(err));
           setAnalyzing(false);
         },
       );
     },
-    [drums, createWorker],
+    [source, createWorker, showResult],
   );
 
   const cancelAnalysis = () => {
@@ -255,34 +315,30 @@ function BeatSlicerLabBody({
     setAnalyzing(false);
   };
 
-  // A different drums stem (including A to B in one update) invalidates the shown result.
-  const drumsId = drums?.id ?? null;
+  // A different analysis source (including A to B in one update) invalidates the shown result.
+  const sourceId = source?.id ?? null;
   useEffect(() => {
-    setResult(null);
-    setAnalyzing(false);
-    setAnalysisError(null);
-    runIdRef.current += 1;
-    clientRef.current?.cancel();
-    if (!drumsId) cacheRef.current.clear();
-  }, [drumsId]);
+    dropShownAnalysis();
+    if (!sourceId) cacheRef.current.clear();
+  }, [sourceId, dropShownAnalysis]);
 
   const setRole = (id: string, role: StemRole) => {
     stopPlayback();
     cacheRef.current.clear();
-    commitStems((cur) =>
-      cur.map((x) => {
-        if (x.id === id) return { ...x, role };
-        if (role === "drums" && x.role === "drums") return { ...x, role: "other" as const };
-        return x;
-      }),
-    );
+    const next = stemsRef.current.map((x) => {
+      if (x.id === id) return { ...x, role };
+      if ((role === "drums" || role === "mix") && x.role === role) return { ...x, role: "other" as const };
+      return x;
+    });
+    dropIfSourceChanges(next);
+    commitStems(() => next);
   };
   const removeStem = (id: string) => {
     stopPlayback();
     commitStems((cur) => cur.filter((x) => x.id !== id));
-    if (drums?.id === id) {
+    if (source?.id === id) {
       cacheRef.current.clear();
-      setResult(null);
+      dropShownAnalysis();
     }
   };
   const toggleMix = (id: string) => commitStems((cur) => cur.map((x) => (x.id === id ? { ...x, inMix: !x.inMix } : x)));
@@ -297,7 +353,13 @@ function BeatSlicerLabBody({
 
   const markers = useMemo(() => (result ? buildDisplayMarkers(result, mode, offsetMs) : null), [result, mode, offsetMs]);
   const rows = useMemo(() => (result ? buildSceneRows(result, mode, offsetMs) : []), [result, mode, offsetMs]);
-  const peaks = useMemo(() => (drums?.buffer ? computeWaveformPeaks(drums.buffer, WAVE_BINS) : null), [drums]);
+  const peaks = useMemo(() => (source?.buffer ? computeWaveformPeaks(source.buffer, WAVE_BINS) : null), [source]);
+  const sourceBuffer = source?.buffer ?? null;
+  // Sections and Frame Engine plan: main thread, source audio only (see deriveSectionsAndPlan).
+  const derived = useMemo((): LabDerived | null => {
+    if (!result || !sourceBuffer || !sourceKind || !resultMatchesSource(resultSourceId, source?.id)) return null;
+    return derive(result, { kind: sourceKind, buffer: sourceBuffer }, decodedBytesOfStems(stemsRef.current));
+  }, [result, resultSourceId, source?.id, sourceBuffer, sourceKind, derive]);
   const duration = result?.duration ?? peaks?.duration ?? 0;
 
   const span = VIEW_SPANS.find((v) => v.id === viewId)?.span ?? null;
@@ -329,10 +391,10 @@ function BeatSlicerLabBody({
   }, [playing, duration]);
 
   const startPlayback = (from: number) => {
-    if (!drums?.buffer) return;
+    if (!source?.buffer) return;
     try {
       if (!playerRef.current) playerRef.current = createLabPlayer(audioContextFactory);
-      const buffers = [drums.buffer, ...stems.filter((s) => s.id !== drums.id && s.inMix && s.buffer).map((s) => s.buffer!)];
+      const buffers = [source.buffer, ...stems.filter((s) => s.id !== source.id && s.inMix && s.buffer).map((s) => s.buffer!)];
       const events = markers ? buildClickEvents(markers, { cuts: clickCuts, downbeats: clickDownbeats }) : [];
       playerRef.current.play(buffers, from, (ctxStart) => scheduleClicks(events, from, ctxStart));
       setPlayhead(from);
@@ -400,7 +462,9 @@ function BeatSlicerLabBody({
         <header className="beat-lab-head">
           <div>
             <h2>Beat-Slicer Labor</h2>
-            <p>Testseite fuer den StemBeatSlicer. Daten bleiben nur im Speicher und werden nicht ins Projekt geschrieben.</p>
+            <p>
+              Testseite fuer den StemBeatSlicer. Ein fertiger Song (MP3 oder WAV) reicht, Stems sind optional. Daten bleiben nur im Speicher und werden nicht ins Projekt geschrieben.
+            </p>
           </div>
           <button type="button" className="beat-lab-close" data-testid="beat-lab-close" aria-label="Schliessen" onClick={() => onClose?.()}>
             ×
@@ -410,7 +474,7 @@ function BeatSlicerLabBody({
         <section className="beat-lab-section" data-testid="beat-lab-stems">
           <div className="beat-lab-row">
             <label className="beat-lab-file">
-              Stems importieren
+              Song oder Stems importieren
               <input
                 type="file"
                 accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a"
@@ -465,7 +529,7 @@ function BeatSlicerLabBody({
                           : `${(s.buffer!.length / s.buffer!.sampleRate).toFixed(2)} s, ${s.buffer!.sampleRate} Hz`}
                     </td>
                     <td>
-                      {s.role === "drums" ? (
+                      {s.id === source?.id ? (
                         "immer"
                       ) : (
                         <input type="checkbox" aria-label={`Im Mix ${s.name}`} checked={s.inMix} disabled={s.status !== "ready"} onChange={() => toggleMix(s.id)} />
@@ -553,6 +617,9 @@ function BeatSlicerLabBody({
             <span>BPM Konfidenz {result.bpmConfidence.toFixed(3)}</span>
             <span>Downbeat Konfidenz {result.downbeatConfidence.toFixed(3)}</span>
             <span>Status {result.status}</span>
+            <span data-testid="beat-lab-source" data-kind={sourceKind ?? ""}>
+              Quelle: {sourceKind === "drums" ? "Drums Stem (bevorzugt)" : "Song (Mix), ohne Stems"}
+            </span>
             <span>
               {result.beats.length} Beats, {result.downbeats.length} Downbeats, {result.scenes.length} Szenen
             </span>
@@ -569,7 +636,58 @@ function BeatSlicerLabBody({
           </section>
         ) : null}
 
-        {drums?.buffer ? (
+        {result && derived ? (
+          <section className="beat-lab-section" data-testid="beat-lab-sections-block">
+            <h3>Abschnitte</h3>
+            {derived.sectionRows.length > 0 ? (
+              <table data-testid="beat-lab-sections">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Label</th>
+                    <th>Start</th>
+                    <th>Ende</th>
+                    <th>Takte</th>
+                    <th>Konfidenz</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {derived.sectionRows.map((sec) => (
+                    <tr key={sec.index} data-testid="beat-lab-section-row" data-label={sec.label}>
+                      <td>{sec.index + 1}</td>
+                      <td>{sec.label}</td>
+                      <td>{formatTime(sec.startTime)}</td>
+                      <td>{formatTime(sec.endTime)}</td>
+                      <td>
+                        {sec.startBar + 1} bis {sec.endBar}
+                      </td>
+                      <td>{sec.confidence.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : null}
+            {derived.sectionsNote ? (
+              <p className="beat-lab-warn" data-testid="beat-lab-sections-note">
+                {derived.sectionsNote}
+              </p>
+            ) : null}
+            {derived.sections && derived.sections.warnings.length > 0 ? (
+              <ul className="beat-lab-warnings" data-testid="beat-lab-sections-warnings">
+                {derived.sections.warnings.map((w) => (
+                  <li key={w}>{w}</li>
+                ))}
+              </ul>
+            ) : null}
+            <p data-testid="beat-lab-frame-scenes">
+              {derived.frameSceneCount !== null
+                ? `Frame Engine Plan: ${derived.frameSceneCount} Szenen bei ${LAB_PLAN_FPS} fps`
+                : (derived.frameNote ?? "Frame Engine Plan nicht moeglich.")}
+            </p>
+          </section>
+        ) : null}
+
+        {source?.buffer ? (
           <section className="beat-lab-section">
             <div className="beat-lab-row">
               <button type="button" data-testid="beat-lab-play" onClick={() => (playing ? stopPlayback() : startPlayback(playhead))}>

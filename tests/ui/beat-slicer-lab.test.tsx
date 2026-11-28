@@ -11,6 +11,7 @@ import {
   STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_TOO_LONG_MESSAGE,
   STEM_TOO_MANY_MESSAGE,
+  deriveSectionsAndPlan,
   formatTime,
   runLabPipeline,
 } from "../../src/ui/beat-slicer-lab/labModel";
@@ -142,7 +143,7 @@ describe("BeatSlicerLab component", () => {
     root = undefined;
   });
 
-  it("drums required, analysis, markers, bar 1, scene list, shift, clicks, profile switch", async () => {
+  it("source required (song or drums), analysis, markers, bar 1, scene list, shift, clicks, profile switch", async () => {
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -158,12 +159,12 @@ describe("BeatSlicerLab component", () => {
 
     expect(q('[data-testid="beat-lab-validation"]')?.getAttribute("data-code")).toBe("NO_STEMS");
 
-    await act(async () => setFiles(q<HTMLInputElement>('[data-testid="beat-lab-input"]')!, ["Song (Bass).wav", "loop.wav"]));
+    await act(async () => setFiles(q<HTMLInputElement>('[data-testid="beat-lab-input"]')!, ["Song (Bass).wav", "Song (Synth).wav"]));
     await flush();
     expect(decode).toHaveBeenCalledTimes(2);
     expect(qa('[data-testid="beat-lab-stem"]').length).toBe(2);
-    expect(q('[data-testid="beat-lab-validation"]')?.getAttribute("data-code")).toBe("NO_DRUMS");
-    expect(q('[data-testid="beat-lab-validation"]')?.textContent).toContain("Drums Stem fehlt");
+    expect(q('[data-testid="beat-lab-validation"]')?.getAttribute("data-code")).toBe("NO_SOURCE");
+    expect(q('[data-testid="beat-lab-validation"]')?.textContent).toContain("Kein Song und kein Drums Stem");
     expect(q<HTMLButtonElement>('[data-testid="beat-lab-analyze"]')!.disabled).toBe(true);
 
     const roles = qa('[data-testid="beat-lab-role"]') as NodeListOf<HTMLSelectElement>;
@@ -460,6 +461,168 @@ describe("BeatSlicerLab component", () => {
     expect(names).toEqual(["first.wav", "third.wav"]);
     expect(host.textContent).not.toContain("second.wav");
     expect(row("third.wav").textContent).toContain("Hz");
+  });
+
+  describe("finished song without stems (full mix default)", () => {
+    const longSong = labKickBuffer(120, 64, 0.5); // 32 bars, long enough for sections
+    const longWan = runLabPipeline(longSong, "wan-2.1");
+
+    async function open(decodeImpl: () => Promise<unknown>) {
+      host = document.createElement("div");
+      document.body.appendChild(host);
+      root = createRoot(host);
+      const workers = fakeWorkerFactory("auto");
+      const decode = vi.fn(decodeImpl);
+      await act(async () => {
+        root!.render(<BeatSlicerLab open decode={decode as never} createWorker={workers.factory} />);
+      });
+      return { h: host, decode, workers };
+    }
+    const byId = (h: HTMLElement, id: string) => h.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    const all = (h: HTMLElement, id: string) => h.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`);
+
+    it("a single MP3 is enough: role song, Analyze enabled, BPM, sections, Frame Engine scene count, no drums needed", async () => {
+      const { h, workers } = await open(async () => longSong);
+      expect(h.textContent).toContain("Song oder Stems importieren");
+      expect(byId(h, "beat-lab-input")!.getAttribute("accept")).toContain(".mp3");
+      await act(async () => setFiles(byId(h, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II.mp3"]));
+      await flush();
+      expect((byId(h, "beat-lab-role") as HTMLSelectElement).value).toBe("mix");
+      expect(byId(h, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+      expect((byId(h, "beat-lab-analyze") as HTMLButtonElement).disabled).toBe(false);
+      await act(async () => byId(h, "beat-lab-analyze")!.click());
+      await flush();
+      // The worker received exactly the song buffer.
+      expect(workers.workers.length).toBe(1);
+      expect(byId(h, "beat-lab-bpm")!.textContent).toBe(`BPM ${longWan.bpm!.toFixed(2)}`);
+      expect(byId(h, "beat-lab-source")!.getAttribute("data-kind")).toBe("mix");
+      expect(byId(h, "beat-lab-source")!.textContent).toContain("ohne Stems");
+      expect(all(h, "beat-lab-scene-row").length).toBe(longWan.scenes.length);
+      const rows = all(h, "beat-lab-section-row");
+      expect(rows.length).toBeGreaterThanOrEqual(1);
+      for (const r of rows) expect(["intro", "buildup", "breakdown", "drop", "outro", "unknown"]).toContain(r.getAttribute("data-label"));
+      expect(byId(h, "beat-lab-sections")!.textContent).toContain("Konfidenz");
+      expect(byId(h, "beat-lab-sections-warnings")!.textContent).toContain("MIX_ONLY");
+      expect(byId(h, "beat-lab-frame-scenes")!.textContent).toBe(`Frame Engine Plan: ${longWan.scenes.length} Szenen bei 24 fps`);
+      expect(byId(h, "beat-lab-sections-note")).toBeNull();
+    });
+
+    it("drums preferred: song plus drums stem analyses the drums stem and says so", async () => {
+      const { h } = await open(async () => longSong);
+      await act(async () => setFiles(byId(h, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II.mp3", "PERCEPTION II (Drums).wav"]));
+      await flush();
+      const roles = all(h, "beat-lab-role") as unknown as NodeListOf<HTMLSelectElement>;
+      expect(roles[0].value).toBe("mix");
+      expect(roles[1].value).toBe("drums");
+      expect(byId(h, "beat-lab-validation")!.textContent).toContain("Drums Stem");
+      await act(async () => byId(h, "beat-lab-analyze")!.click());
+      await flush();
+      expect(byId(h, "beat-lab-source")!.getAttribute("data-kind")).toBe("drums");
+      expect(byId(h, "beat-lab-sections-warnings")!.textContent).not.toContain("MIX_ONLY");
+      expect(byId(h, "beat-lab-sections-warnings")!.textContent).toContain("DRUMS_ONLY");
+    });
+
+    it("a second unmatched file becomes Sonstiges, setting a role to song demotes the previous song", async () => {
+      const { h } = await open(async () => longSong);
+      await act(async () => setFiles(byId(h, "beat-lab-input") as HTMLInputElement, ["First Song.mp3", "Second Song.mp3"]));
+      await flush();
+      const roles = () => all(h, "beat-lab-role") as unknown as NodeListOf<HTMLSelectElement>;
+      expect(roles()[0].value).toBe("mix");
+      expect(roles()[1].value).toBe("other");
+      expect(byId(h, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+      await act(async () => setSelect(roles()[1], "mix"));
+      expect(roles()[0].value).toBe("other");
+      expect(roles()[1].value).toBe("mix");
+      expect(byId(h, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+    });
+
+    it("a piece too short for sections still shows the analysis and the plan, with a German note", async () => {
+      const { h } = await open(async () => kick);
+      await act(async () => setFiles(byId(h, "beat-lab-input") as HTMLInputElement, ["kurz.wav"]));
+      await flush();
+      await act(async () => byId(h, "beat-lab-analyze")!.click());
+      await flush();
+      expect(byId(h, "beat-lab-bpm")).toBeTruthy();
+      expect(all(h, "beat-lab-section-row").length).toBe(0);
+      expect(byId(h, "beat-lab-sections-note")!.textContent).toContain("Keine Abschnitte");
+      expect(byId(h, "beat-lab-frame-scenes")!.textContent).toBe(`Frame Engine Plan: ${wan.scenes.length} Szenen bei 24 fps`);
+    });
+
+    it("adding a drums stem after the song analysis drops the shown result (source changed)", async () => {
+      const { h } = await open(async () => longSong);
+      await act(async () => setFiles(byId(h, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II.mp3"]));
+      await flush();
+      await act(async () => byId(h, "beat-lab-analyze")!.click());
+      await flush();
+      expect(byId(h, "beat-lab-stats")).toBeTruthy();
+      await act(async () => setFiles(byId(h, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II (Drums).wav"]));
+      await flush();
+      expect(byId(h, "beat-lab-stats")).toBeNull();
+      expect(byId(h, "beat-lab-sections-block")).toBeNull();
+      expect(byId(h, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+    });
+
+    it("does not derive sections from a stale result after a role switch or after importing drums", async () => {
+      const songBuf = labKickBuffer(120, 64, 0.5);
+      const drumsBuf = labKickBuffer(120, 80, 0.5);
+      expect(Math.abs(songBuf.length / songBuf.sampleRate - drumsBuf.length / drumsBuf.sampleRate)).toBeGreaterThan(1);
+      const derive = vi.fn((result: Parameters<typeof deriveSectionsAndPlan>[0], source: Parameters<typeof deriveSectionsAndPlan>[1], used?: number) => {
+        const bufDur = source.buffer.length / source.buffer.sampleRate;
+        expect(Math.abs(result.duration - bufDur), `stale derive: result ${result.duration}s on buffer ${bufDur}s`).toBeLessThan(1e-6);
+        return deriveSectionsAndPlan(result, source, used);
+      });
+      const mount = async () => {
+        host = document.createElement("div");
+        document.body.appendChild(host);
+        root = createRoot(host);
+        const workers = fakeWorkerFactory("auto");
+        const decode = vi.fn(async (file: File) => (/drums/i.test(file.name) ? drumsBuf : songBuf));
+        await act(async () => {
+          root!.render(<BeatSlicerLab open decode={decode} createWorker={workers.factory} derive={derive} />);
+        });
+        return host;
+      };
+      const by = (h: HTMLElement, id: string) => h.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      const all = (h: HTMLElement, id: string) => h.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`);
+
+      // Role switch: drums (80 s) is the source, then the drums role becomes other. Source is the 64 s song.
+      const h1 = await mount();
+      await act(async () => setFiles(by(h1, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II.mp3", "PERCEPTION II (Drums).wav"]));
+      await flush();
+      await act(async () => by(h1, "beat-lab-analyze")!.click());
+      await flush();
+      expect(by(h1, "beat-lab-source")!.getAttribute("data-kind")).toBe("drums");
+      expect(by(h1, "beat-lab-sections-block")).toBeTruthy();
+      const afterDrums = derive.mock.calls.length;
+      expect(afterDrums).toBeGreaterThan(0);
+      const roles = all(h1, "beat-lab-role") as unknown as NodeListOf<HTMLSelectElement>;
+      expect(roles[1].value).toBe("drums");
+      await act(async () => setSelect(roles[1], "other"));
+      expect(by(h1, "beat-lab-sections-block")).toBeNull();
+      expect(by(h1, "beat-lab-stats")).toBeNull();
+      expect(derive.mock.calls.length).toBe(afterDrums);
+      expect(by(h1, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+
+      await act(async () => root!.unmount());
+      host?.remove();
+      derive.mockClear();
+
+      // Import: song (64 s) is analyzed, then a drums stem (80 s) is added.
+      const h2 = await mount();
+      await act(async () => setFiles(by(h2, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II.mp3"]));
+      await flush();
+      await act(async () => by(h2, "beat-lab-analyze")!.click());
+      await flush();
+      expect(by(h2, "beat-lab-source")!.getAttribute("data-kind")).toBe("mix");
+      const afterMix = derive.mock.calls.length;
+      expect(afterMix).toBeGreaterThan(0);
+      await act(async () => setFiles(by(h2, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II (Drums).wav"]));
+      await flush();
+      expect(by(h2, "beat-lab-sections-block")).toBeNull();
+      expect(by(h2, "beat-lab-stats")).toBeNull();
+      expect(derive.mock.calls.length).toBe(afterMix);
+      expect(by(h2, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+    });
   });
 
   it("renders nothing when closed", async () => {

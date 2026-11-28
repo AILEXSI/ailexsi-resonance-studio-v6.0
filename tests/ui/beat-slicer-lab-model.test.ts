@@ -4,6 +4,7 @@ import {
   CLICK_LENGTH_SEC,
   DEFAULT_BASS_OFFSET_MS,
   DEFAULT_LAB_PROFILE,
+  LAB_PLAN_FPS,
   LAB_PROFILES,
   MAX_BASS_OFFSET_MS,
   barLabel,
@@ -20,9 +21,14 @@ import {
   STEM_TOO_LONG_MESSAGE,
   STEM_TOO_MANY_MESSAGE,
   assertStemDuration,
+  analysisCopyReservedBytes,
   assertStemFileSize,
+  deriveSectionsAndPlan,
+  roleForImport,
+  MAX_DECODED_BYTES_TOTAL,
   durationOfBuffer,
   guessStemRole,
+  resultMatchesSource,
   isLabProfile,
   markerShiftSec,
   planStemImport,
@@ -54,15 +60,16 @@ describe("labModel: stem roles", () => {
     expect(guessStemRole("Song (Bass).wav")).toBe("bass");
     expect(guessStemRole("Song (Vocals).wav")).toBe("vocals");
     expect(guessStemRole("Song (Instrumental).wav")).toBe("music");
-    expect(guessStemRole("track.wav")).toBe("other");
+    expect(guessStemRole("track.wav")).toBe("mix");
+    expect(guessStemRole("PERCEPTION II (Other).wav")).toBe("other");
   });
 
-  it("requires exactly one decoded drums stem", () => {
+  it("needs one decoded source: exactly one drums stem, or else one song (mix)", () => {
     expect(validateStems([]).code).toBe("NO_STEMS");
     const noDrums = validateStems([stem({ id: "a", role: "bass" }), stem({ id: "b", role: "vocals" })]);
     expect(noDrums.ok).toBe(false);
-    expect(noDrums.code).toBe("NO_DRUMS");
-    expect(noDrums.message).toContain("Drums Stem fehlt");
+    expect(noDrums.code).toBe("NO_SOURCE");
+    expect(noDrums.message).toContain("Kein Song und kein Drums Stem");
     expect(validateStems([stem({ id: "a", role: "drums" }), stem({ id: "b", role: "drums" })]).code).toBe("MULTIPLE_DRUMS");
     expect(validateStems([stem({ id: "a", role: "drums", status: "decoding", buffer: null })]).code).toBe("DRUMS_NOT_READY");
     const err = validateStems([stem({ id: "a", role: "drums", status: "error", buffer: null, error: "kaputt" })]);
@@ -71,6 +78,172 @@ describe("labModel: stem roles", () => {
     const ok = validateStems([stem({ id: "a", role: "bass" }), stem({ id: "d", role: "drums" })]);
     expect(ok.ok).toBe(true);
     expect(ok.drums?.id).toBe("d");
+  });
+});
+
+describe("labModel: role keywords are whole words (separators: _ - . digits and other non-letters)", () => {
+  const cases: [string, ReturnType<typeof guessStemRole>][] = [
+    // QA examples (H2): substring hits must not fire; whole words must.
+    ["Mother.mp3", "mix"],
+    ["Another Day.mp3", "mix"],
+    ["Brother.wav", "mix"],
+    ["Melody.mp3", "mix"],
+    ["Kickstarter.mp3", "mix"],
+    ["Beat It.mp3", "drums"], // "beat" is a whole word, same rule as Beat-01
+    ["Voice of Reason.mp3", "vocals"], // "voice" is a whole word, same rule as Beat It
+    // Intended stem names, including separators.
+    ["perc_loop.wav", "drums"],
+    ["Beat-01.wav", "drums"],
+    ["beat01.wav", "drums"],
+    ["Beats.wav", "drums"],
+    ["Percussion.wav", "drums"],
+    ["kick_02.wav", "drums"],
+    ["vocals.wav", "vocals"],
+    ["Song (Vocals).wav", "vocals"],
+    ["Song (Drums).mp3", "drums"],
+    ["Song (Bass).wav", "bass"],
+    ["Song (Instrumental).wav", "music"],
+    ["Song (Perc).wav", "drums"],
+    ["Song_beat.wav", "drums"],
+    ["PERCEPTION II (Other).wav", "other"],
+    ["PERCEPTION II (Drums).wav", "drums"],
+    ["PERCEPTION II.mp3", "mix"],
+    ["stem-test-from-martin-2026-11-28.mp3", "mix"],
+    ["heartbeat.wav", "mix"],
+    ["upbeat.mp3", "mix"],
+    ["beatbox.wav", "mix"],
+    ["The Voice.mp3", "vocals"],
+    // H3: Unicode letters are part of the word, not separators.
+    ["Äbeat.mp3", "mix"],
+    ["beatÜ.mp3", "mix"],
+    ["Überbeat.mp3", "mix"],
+    ["Gesang.wav", "vocals"],
+    ["Gesang", "vocals"],
+    ["Kick_01.wav", "drums"],
+    // N1 (by design): no separator between Song and Drums.
+    ["SongDrums.wav", "mix"],
+    ["Song_Drums.wav", "drums"],
+  ];
+  it.each(cases)("%s -> %s", (name, role) => {
+    expect(guessStemRole(name)).toBe(role);
+  });
+
+  it("resultMatchesSource is true only for the same non-empty stem id", () => {
+    expect(resultMatchesSource("stem-1", "stem-1")).toBe(true);
+    expect(resultMatchesSource("stem-1", "stem-2")).toBe(false);
+    expect(resultMatchesSource(null, "stem-1")).toBe(false);
+    expect(resultMatchesSource("stem-1", null)).toBe(false);
+    expect(resultMatchesSource("", "")).toBe(false);
+    expect(resultMatchesSource(undefined, undefined)).toBe(false);
+  });
+});
+
+describe("labModel: song without stems (mix) is the default source", () => {
+  it("a name without stem keywords is a song; a second song becomes other; stem keywords keep their role", () => {
+    expect(guessStemRole("stem-test-from-martin-2026-11-28.mp3")).toBe("mix");
+    expect(roleForImport("PERCEPTION II.mp3", [])).toBe("mix");
+    expect(guessStemRole("PERCEPTION II (Drums).wav")).toBe("drums");
+    expect(guessStemRole("Song (Perc).wav")).toBe("drums");
+    expect(guessStemRole("Song_beat.wav")).toBe("drums");
+    expect(guessStemRole("beats.wav")).toBe("drums");
+    expect(guessStemRole("percussion.wav")).toBe("drums");
+    expect(guessStemRole("heartbeat.wav")).toBe("mix");
+    expect(roleForImport("Other.mp3", ["mix"])).toBe("other");
+    expect(roleForImport("Second Song.mp3", ["mix"])).toBe("other");
+    expect(roleForImport("Second Song.mp3", ["drums"])).toBe("mix");
+    expect(roleForImport("Song (Drums).mp3", ["mix"])).toBe("drums");
+    expect(roleForImport("Song (Bass).mp3", ["mix"])).toBe("bass");
+  });
+
+  it("a single ready song is enough: source is the mix, Analyze is allowed", () => {
+    const v = validateStems([stem({ id: "m", role: "mix" })]);
+    expect(v.ok).toBe(true);
+    expect(v.code).toBe("OK");
+    expect(v.sourceKind).toBe("mix");
+    expect(v.source?.id).toBe("m");
+    expect(v.drums).toBeNull();
+    expect(v.message).toContain("ohne Stems");
+  });
+
+  it("drums preferred: with drums and a song, the slicer source is the drums stem", () => {
+    const v = validateStems([stem({ id: "m", role: "mix" }), stem({ id: "b", role: "bass" }), stem({ id: "d", role: "drums" })]);
+    expect(v.ok).toBe(true);
+    expect(v.sourceKind).toBe("drums");
+    expect(v.source?.id).toBe("d");
+    expect(v.drums?.id).toBe("d");
+  });
+
+  it("fail closed: drums still decoding or failed never falls back to the song; song states; more than one song", () => {
+    const decodingDrums = validateStems([stem({ id: "m", role: "mix" }), stem({ id: "d", role: "drums", status: "decoding", buffer: null })]);
+    expect(decodingDrums.ok).toBe(false);
+    expect(decodingDrums.code).toBe("DRUMS_NOT_READY");
+    expect(decodingDrums.source).toBeNull();
+    expect(validateStems([stem({ id: "m", role: "mix" }), stem({ id: "d", role: "drums", status: "error", buffer: null, error: "kaputt" })]).code).toBe(
+      "DRUMS_NOT_READY",
+    );
+    expect(validateStems([stem({ id: "m", role: "mix", status: "decoding", buffer: null })]).code).toBe("MIX_NOT_READY");
+    const err = validateStems([stem({ id: "m", role: "mix", status: "error", buffer: null, error: "kaputt" })]);
+    expect(err.code).toBe("MIX_NOT_READY");
+    expect(err.message).toContain("kaputt");
+    expect(validateStems([stem({ id: "a", role: "mix" }), stem({ id: "b", role: "mix" })]).code).toBe("MULTIPLE_MIX");
+    expect(validateStems([stem({ id: "a", role: "bass" }), stem({ id: "b", role: "other" })]).code).toBe("NO_SOURCE");
+  });
+});
+
+describe("labModel: sections and Frame Engine plan after the analysis", () => {
+  const long = labKickBuffer(120, 64, 0.5); // 32 bars at 120 BPM
+  const longResult = runLabPipeline(long, "wan-2.1");
+
+  it("song (mix) source: sections OK, stemsUsed [mix], MIX_ONLY, adapter scene count equals the slicer scene count", () => {
+    const d = deriveSectionsAndPlan(longResult, { kind: "mix", buffer: long });
+    expect(d.sourceKind).toBe("mix");
+    expect(d.sections?.status).toBe("OK");
+    expect(d.sections?.stemsUsed).toEqual(["mix"]);
+    expect(d.sections?.warnings).toContain("MIX_ONLY");
+    expect(d.sectionRows.length).toBeGreaterThanOrEqual(1);
+    expect(d.sectionsNote).toBeNull();
+    for (const sec of d.sectionRows) expect(["intro", "buildup", "breakdown", "drop", "outro", "unknown"]).toContain(sec.label);
+    expect(d.frameSceneCount).toBe(longResult.scenes.length);
+    expect(d.frameNote).toBeNull();
+    expect(LAB_PLAN_FPS).toBe(24);
+    expect(analysisCopyReservedBytes()).toBe(0);
+  });
+
+  it("drums source: sections use the drums slot (stemsUsed [drums])", () => {
+    const d = deriveSectionsAndPlan(longResult, { kind: "drums", buffer: long });
+    expect(d.sections?.status).toBe("OK");
+    expect(d.sections?.stemsUsed).toEqual(["drums"]);
+    expect(d.sections?.warnings).not.toContain("MIX_ONLY");
+  });
+
+  it("source and sections are identical for the same audio (mix as default path equals drums slot)", () => {
+    const a = deriveSectionsAndPlan(longResult, { kind: "mix", buffer: long });
+    const b = deriveSectionsAndPlan(longResult, { kind: "drums", buffer: long });
+    expect(JSON.stringify(a.sectionRows)).toBe(JSON.stringify(b.sectionRows));
+  });
+
+  it("a piece that is too short gives a German note instead of sections, the plan still works", () => {
+    const d = deriveSectionsAndPlan(wan, { kind: "mix", buffer: kick });
+    expect(d.sectionRows).toEqual([]);
+    expect(d.sectionsNote).toContain("Keine Abschnitte");
+    expect(d.frameSceneCount).toBe(wan.scenes.length);
+  });
+
+  it("fail closed: not OK result, wrong length audio, exceeded budget; reservation always released", () => {
+    const bad = { ...longResult, status: "NO_BEATS" } as unknown as typeof longResult;
+    const n = deriveSectionsAndPlan(bad, { kind: "mix", buffer: long });
+    expect(n.sections).toBeNull();
+    expect(n.sectionsNote).toContain("Analyse nicht OK");
+    expect(n.frameSceneCount).toBeNull();
+    expect(n.frameNote).toContain("nicht moeglich");
+    const w = deriveSectionsAndPlan(longResult, { kind: "mix", buffer: kick });
+    expect(w.sections?.status).toBe("INVALID_INPUT");
+    expect(w.sectionsNote).toContain("Audio ungueltig");
+    const over = deriveSectionsAndPlan(longResult, { kind: "mix", buffer: long }, MAX_DECODED_BYTES_TOTAL);
+    expect(over.sections).toBeNull();
+    expect(over.sectionsNote).toContain("Abschnitte nicht berechnet");
+    expect(over.frameSceneCount).toBe(longResult.scenes.length);
+    expect(analysisCopyReservedBytes()).toBe(0);
   });
 });
 

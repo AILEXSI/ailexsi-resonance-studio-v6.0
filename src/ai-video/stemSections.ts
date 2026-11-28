@@ -50,13 +50,21 @@ export interface StemAudio {
 }
 
 export interface StemSectionsInput {
-  /** Drums stem audio (required; same audio the slicer result came from). */
-  drums: StemAudio;
+  /**
+   * Drums stem audio (optional, preferred when present; same audio the slicer
+   * result came from). Without drums, `mix` is required and drives the drum
+   * slot (onsets come from the slicer result either way).
+   */
+  drums?: StemAudio;
   bass?: StemAudio;
   /** Synth / other / music stem. */
   other?: StemAudio;
   vocals?: StemAudio;
-  /** Full mix (optional; used for energy and as "other stems present" evidence). */
+  /**
+   * Full mix. With drums present: optional, used for energy and as "other stems
+   * present" evidence. Without drums: the primary input (finished song, no
+   * stems), result warns MIX_ONLY and stemsUsed lists "mix".
+   */
   mix?: StemAudio;
 }
 
@@ -422,8 +430,9 @@ export function labelSection(ctx: {
 }
 
 /**
- * Detects sections from an OK slicer result (drums) plus optional stems.
- * Never throws; invalid input gives status INVALID_INPUT with an error text.
+ * Detects sections from an OK slicer result plus audio: a drums stem, or, when
+ * no drums stem is given, the full mix (drums ?? mix). Bass / other / vocals are
+ * optional additive evidence in both cases. Never throws; invalid input gives status INVALID_INPUT with an error text.
  */
 export function detectSections(
   result: StemBeatSlicerResult,
@@ -447,28 +456,39 @@ export function detectSections(
   if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_DURATION_SEC) {
     return emptyResult("INVALID_INPUT", "result duration invalid", params);
   }
-  if (!stems || typeof stems !== "object" || !validAudio(stems.drums)) {
-    return emptyResult("INVALID_INPUT", "drums stem audio missing or invalid (sampleRate 8000..384000, length 1 sample..1200 s)", params, duration);
+  const mixOnly = !!stems && typeof stems === "object" && stems.drums === undefined && stems.mix !== undefined;
+  if (!stems || typeof stems !== "object" || !validAudio(mixOnly ? stems.mix : stems.drums)) {
+    return emptyResult(
+      "INVALID_INPUT",
+      "drums stem audio (or, without drums, mix audio) missing or invalid (sampleRate 8000..384000, length 1 sample..1200 s)",
+      params,
+      duration,
+    );
   }
+  // Without a drums stem the mix drives the drum slot; the separate mix role is then not used twice.
+  const audioOf = (role: StemRole): unknown =>
+    mixOnly ? (role === "drums" ? stems.mix : role === "mix" ? undefined : (stems as unknown as Record<string, unknown>)[role]) : (stems as unknown as Record<string, unknown>)[role];
+  const roleName = (role: StemRole): StemRole => (mixOnly && role === "drums" ? "mix" : role);
   const used: StemRole[] = [];
   for (const role of STEM_ROLES) {
-    const a = (stems as unknown as Record<string, unknown>)[role];
+    const a = audioOf(role);
     if (a === undefined) continue;
-    if (!validAudio(a)) return emptyResult("INVALID_INPUT", `${role} stem audio invalid`, params, duration);
+    if (!validAudio(a)) return emptyResult("INVALID_INPUT", `${roleName(role)} stem audio invalid`, params, duration);
     const d = a.samples.length / a.sampleRate;
     if (Math.abs(d - duration) > maxLengthDiffSec) {
-      return emptyResult("INVALID_INPUT", `${role} stem length ${d.toFixed(3)} s differs from ${duration.toFixed(3)} s`, params, duration);
+      return emptyResult("INVALID_INPUT", `${roleName(role)} stem length ${d.toFixed(3)} s differs from ${duration.toFixed(3)} s`, params, duration);
     }
     let finite = true;
     for (let i = 0; i < a.samples.length; i++) if (!Number.isFinite(a.samples[i]!)) { finite = false; break; }
-    if (!finite) return emptyResult("INVALID_INPUT", `${role} stem has non finite samples`, params, duration);
+    if (!finite) return emptyResult("INVALID_INPUT", `${roleName(role)} stem has non finite samples`, params, duration);
     used.push(role);
   }
+  const reportedUsed: StemRole[] = used.map(roleName);
   const downbeats = Array.isArray(result.downbeats) ? result.downbeats.filter((t) => Number.isFinite(t) && t >= 0 && t < duration) : [];
   for (let i = 1; i < downbeats.length; i++) {
     if (!(downbeats[i]! > downbeats[i - 1]!)) return emptyResult("INVALID_INPUT", "downbeats not strictly increasing", params, duration);
   }
-  if (downbeats.length < 2) return { ...emptyResult("NO_BARS", "fewer than 2 downbeats", params, duration), stemsUsed: used };
+  if (downbeats.length < 2) return { ...emptyResult("NO_BARS", "fewer than 2 downbeats", params, duration), stemsUsed: reportedUsed };
   const barPeriod = quantile(downbeats.slice(1).map((t, i) => t - downbeats[i]!), 0.5);
   const barTimes = [...downbeats];
   const lastEnd = Math.min(duration, downbeats[downbeats.length - 1]! + barPeriod);
@@ -478,14 +498,14 @@ export function detectSections(
   if (nb > MAX_SECTION_BARS) {
     return {
       ...emptyResult("INVALID_INPUT", `${nb} bars exceeds MAX_SECTION_BARS (${MAX_SECTION_BARS})`, params, duration),
-      stemsUsed: used,
+      stemsUsed: reportedUsed,
       barCount: nb,
     };
   }
   if (nb < 2 * minSectionBars) {
     return {
       ...emptyResult("TOO_SHORT", `${nb} bars < 2 * minSectionBars (${minSectionBars})`, params, duration),
-      stemsUsed: used,
+      stemsUsed: reportedUsed,
       barCount: nb,
     };
   }
@@ -504,7 +524,7 @@ export function detectSections(
   const drumOnsets = (result.onsets ?? []).map((o) => o.time).filter(Number.isFinite).sort((a, b) => a - b);
   const perStem: Partial<Record<StemRole, StemBarFeatures[]>> = {};
   for (const role of used) {
-    const audio = (stems as Record<StemRole, StemAudio>)[role];
+    const audio = audioOf(role) as StemAudio;
     perStem[role] = normalizeStem(rawBarFeatures(audio, barTimes, bpbArr, role === "drums" ? drumOnsets : null));
   }
   const weight: Record<StemRole, number> = { drums: 1, bass: 1, other: 1, vocals: 0.5, mix: 0 };
@@ -605,7 +625,8 @@ export function detectSections(
     };
   });
   if (!perStem.bass) warnings.push("NO_BASS_STEM");
-  if (!perStem.other && !perStem.vocals) warnings.push(perStem.mix ? "OTHERS_FROM_MIX_ONLY" : "DRUMS_ONLY");
+  if (mixOnly) warnings.push("MIX_ONLY");
+  else if (!perStem.other && !perStem.vocals) warnings.push(perStem.mix ? "OTHERS_FROM_MIX_ONLY" : "DRUMS_ONLY");
   if (result.downbeatConfidence < 0.1) warnings.push("DOWNBEAT_LOW_CONFIDENCE_PHRASE_GRID_UNCERTAIN");
   if (sections.length === 1) warnings.push("SINGLE_SECTION");
   return {
@@ -614,7 +635,7 @@ export function detectSections(
     warnings,
     error: null,
     duration,
-    stemsUsed: used,
+    stemsUsed: reportedUsed,
     barCount: nb,
     bars,
     novelty,
