@@ -13,7 +13,6 @@ import {
   DEFAULT_LAB_PROFILE,
   LAB_PROFILES,
   MAX_BASS_OFFSET_MS,
-  MAX_DECODED_BYTES_TOTAL,
   MAX_STEM_FILE_BYTES,
   STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_ROLES,
@@ -23,6 +22,7 @@ import {
   assertStemDuration,
   decodedBytesOf,
   decodedBytesOfStems,
+  remainingDecodedBytes,
   buildClickEvents,
   buildDisplayMarkers,
   buildSceneRows,
@@ -183,12 +183,12 @@ function BeatSlicerLabBody({
           // R3: a stem removed while it waited in the queue is never decoded.
           if (!stemsRef.current.some((x) => x.id === item.id)) continue;
           try {
-            const remaining = MAX_DECODED_BYTES_TOTAL - decodedBytesOfStems(stemsRef.current);
+            const remaining = remainingDecodedBytes(stemsRef.current);
             const buffer = await decode(item.file, { remainingBytes: remaining });
             if (!stemsRef.current.some((x) => x.id === item.id)) continue; // removed during decode: drop the buffer
             assertStemDuration(buffer);
             // R2: total decoded budget, authoritative check on the real buffer.
-            assertFitsRemaining(MAX_DECODED_BYTES_TOTAL - decodedBytesOfStems(stemsRef.current), decodedBytesOf(buffer));
+            assertFitsRemaining(remainingDecodedBytes(stemsRef.current), decodedBytesOf(buffer));
             commitStems((cur) => cur.map((x) => (x.id === item.id ? { ...x, status: "ready" as const, buffer, error: null } : x)));
           } catch (err: unknown) {
             commitStems((cur) =>
@@ -228,7 +228,7 @@ function BeatSlicerLabBody({
       setAnalyzing(true);
       setAnalysisError(null);
       if (!clientRef.current) clientRef.current = createAnalysisClient(createWorker);
-      clientRef.current.run(drums.buffer, pid).then(
+      clientRef.current.run(drums.buffer, pid, decodedBytesOfStems(stemsRef.current)).then(
         (r) => {
           // Stale run (newer analysis, drums change, close): never shown, never cached.
           if (runIdRef.current !== runId) return;

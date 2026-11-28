@@ -95,15 +95,20 @@ Messung im echten Browser bzw. der EXE ist ein Human Test.
 
 ## Grenzen vor dem Dekodieren (Security Resthinweise R1 bis R3)
 
-- R1, WAV: Die Dauer wird aus dem Header gelesen, bevor irgendetwas dekodiert wird. Die erste MiB der Datei wird als Kopf gelesen, `readWavHeader` (additiver Export in `stemBeatSlicer.ts`, `parseWav` bleibt unveraendert) prueft Format, Bit Tiefe, Kanaele, Rate und Frame Groesse wie `parseWav`. Ist die Dauer groesser als 1200 s, wird die Datei abgelehnt, ohne dass Samples gelesen oder dekodiert werden. Streaming WAVs mit Groesse 0xFFFFFFFF werden ueber die echte Dateigroesse begrenzt. Ein kaputter Header lehnt den Stem ab (fail closed).
+- R1, WAV: Die Dauer wird aus dem Header gelesen, bevor irgendetwas dekodiert wird. Die erste MiB der Datei wird als Kopf gelesen, `readWavHeader` (additiver Export in `stemBeatSlicer.ts`, `parseWav` bleibt unveraendert) prueft Format, Bit Tiefe, Kanaele, Rate und Frame Groesse wie `parseWav`. Die Chunks werden reihenfolgeunabhaengig gelesen (`fmt` darf nach `data` stehen), die Schleife bleibt begrenzt, fehlendes `fmt` im Prefix lehnt ab (fail closed). Ist die Dauer groesser als 1200 s, wird die Datei abgelehnt, ohne dass Samples gelesen oder dekodiert werden. Streaming WAVs mit Groesse 0xFFFFFFFF werden ueber die echte Dateigroesse begrenzt. Ein kaputter Header lehnt den Stem ab (fail closed).
 - R1, komprimiert (MP3, OGG, M4A und alles ohne RIFF/WAVE Kennung): eigene Obergrenze von 48 MB pro Datei. WAV bleibt bis 256 MB erlaubt. Erkannt wird am Inhalt, nicht am Dateinamen.
-- R2: Summe aller fertigen Stems `length * Kanaele * 4` darf 1,5 GB nicht ueberschreiten. Fuer WAV wird vor dem Dekodieren geschaetzt (48 kHz), nach dem Dekodieren zaehlt der echte Puffer. Der Stem, der das Budget sprengen wuerde, wird mit deutscher Meldung abgelehnt und sein Puffer verworfen, bereits geladene Stems bleiben. Entfernen eines Stems gibt Budget frei.
+- R2: Summe aller fertigen Stems `length * Kanaele * 4` darf 1,5 GB nicht ueberschreiten. Fuer WAV wird vor dem Dekodieren geschaetzt (48 kHz), nach dem Dekodieren zaehlt der echte Puffer. Der Stem, der das Budget sprengen wuerde, wird mit deutscher Meldung abgelehnt und sein Puffer verworfen, bereits geladene Stems bleiben. Entfernen eines Stems gibt Budget frei. Die Kanal-Kopie der Drums an den Worker zaehlt mit: sie wird vor dem Kopieren reserviert und nach Transfer, Ende oder Abbruch wieder freigegeben. Ein neuer Decode sieht die Reservierung in `remainingDecodedBytes`.
 - R3: Stems, die vor dem Dekodieren aus der Liste entfernt wurden, werden nicht mehr dekodiert. Wird ein Stem waehrend des Dekodierens entfernt, wird der Puffer sofort verworfen. Die Quelle der Wahrheit ist `stemsRef`, das synchron ueber `commitStems` aktualisiert wird.
+- N3: `parseAnalyzeRequest` verlangt `sampleRate <= MAX_SAMPLE_RATE` (384000) und eine Kanal-Laenge von mindestens 1.
 - Bekannt, nicht geaendert: Escape schliesst das Labor auch aus Eingabefeldern darin (es gibt dort keine inneren Dialoge).
+
+### Restrisiko bei komprimierten Dateien (N1, bewusst nicht mit Parsern geschlossen)
+
+Es gibt keine Container Parser fuer Xing, VBRI, Ogg Granule oder MP4 `mvhd`. Die 48 MB Grenze begrenzt die Dateigroesse, nicht die dekodierte Groesse. Ein knapp 48 MB grosses MP3, Opus oder aehnliches mit sehr niedriger Bitrate (etwa 6 bis 8 kbps) kann theoretisch sehr lange und damit viele Gigabyte transient dekodieren, bevor die Pruefung am echten Puffer greift. Das kann im Renderer knapp werden (Selbst-DoS mit einer selbst gewaehlten Datei). Nach dem Dekodieren gilt weiter das 1,5 GB Budget und die 1200 s Grenze, der Stem wird dann typisiert verworfen. WAV ist ueber den Header vor dem Dekodieren geschuetzt. Dieses Restrisiko bleibt dokumentiert, ohne zusaetzliche Parser.
 
 ## Ladefehler (Error Boundary)
 
-Schlaegt das Laden des Labor Chunks oder des Worker Chunks fehl (Netz, Cache, Update), faengt `LabErrorBoundary` (`LabErrorBoundary.tsx`, klein und statisch importiert) den Fehler ab. Es erscheint "Das Labor konnte nicht geladen werden. Bitte Verbindung pruefen und das Labor erneut oeffnen." mit einem Schliessen Knopf, die App stuerzt nicht ab. Die Stile sind inline, weil das Labor CSS im Labor Chunk liegt. `React.lazy` merkt sich einen fehlgeschlagenen Import dauerhaft, darum wird die lazy Komponente beim Schliessen des Fehlers neu erzeugt und ein erneutes Oeffnen laedt den Chunk wirklich neu. Test: `tests/ui/beat-slicer-lab-boundary.test.tsx`.
+Schlaegt das Laden des Labor Chunks oder des Worker Chunks fehl (Netz, Cache, Update), oder wirft das Labor beim Rendern, faengt `LabErrorBoundary` (`LabErrorBoundary.tsx`, klein und statisch importiert) den Fehler ab. Die App stuerzt nicht ab. Die UI zeigt nur feste deutsche Texte, nie Fehlerdetails: bei einem Ladefehler "Das Labor konnte nicht geladen werden. Bitte Verbindung pruefen und das Labor erneut oeffnen.", bei einem Renderfehler "Das Labor konnte nicht angezeigt werden. Sie koennen es erneut versuchen oder schliessen." Es gibt "Erneut versuchen" (erzeugt die lazy Komponente neu und setzt die Boundary zurueck, das Labor bleibt offen) und "Schliessen". Die Stile sind inline, weil das Labor CSS im Labor Chunk liegt. `React.lazy` merkt sich einen fehlgeschlagenen Import dauerhaft, darum wird die lazy Komponente bei Retry und beim Schliessen neu erzeugt. Test: `tests/ui/beat-slicer-lab-boundary.test.tsx`.
 
 ## Dateien
 
@@ -115,6 +120,7 @@ Schlaegt das Laden des Labor Chunks oder des Worker Chunks fehl (Netz, Cache, Up
 | `src/ui/beat-slicer-lab/analysis.worker.ts` | Module Worker Einstieg |
 | `src/ui/beat-slicer-lab/analysisClient.ts` | Hauptthread Client: Lauf Id, Abloesen, Terminieren, kein Rueckfall |
 | `src/ui/beat-slicer-lab/BeatSlicerLab.tsx` | Overlay Komponente |
+| `src/ui/beat-slicer-lab/LabErrorBoundary.tsx` | Error Boundary um den lazy Import, Retry, getrennte Texte |
 | `src/ui/beat-slicer-lab/beat-slicer-lab.css` | Stile, alle Klassen mit Praefix `beat-lab-` |
 | `src/ui/toolbar/Toolbar.tsx` | optionaler Prop `onOpenBeatLab`, Knopf nur wenn gesetzt |
 | `src/app/App.tsx` | Zustand offen/zu, Knopf verdrahtet, Editor Tasten aus solange offen, Overlay gerendert |

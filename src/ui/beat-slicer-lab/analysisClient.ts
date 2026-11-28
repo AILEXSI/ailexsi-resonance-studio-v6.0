@@ -5,12 +5,15 @@
  *   worker, which really stops a running analysis, and rejects the old run.
  * - Channel data is copied once on the main thread (an AudioBuffer cannot be
  *   detached) and that copy is transferred to the worker, no second copy.
+ * - The copy is reserved against the 1.5 GiB decoded budget before it is made,
+ *   and released after the transfer settles, the run finishes, or it is cancelled.
  * - Fail closed: a worker error, a bad message or a missing Worker rejects with
  *   a typed AnalysisError. There is no fallback to main thread analysis.
  */
 
 import type { AudioBufferLike, StemBeatSlicerResult } from "../../ai-video/stemBeatSlicer.ts";
 import { AnalysisError, parseAnalyzeResponse, type AnalyzeRequest } from "./analysisProtocol.ts";
+import { decodedBytesOf, releaseAnalysisCopy, reserveAnalysisCopy } from "./labModel.ts";
 
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -29,7 +32,8 @@ export const createAnalysisWorker: CreateAnalysisWorker = () => {
 };
 
 export interface AnalysisClient {
-  run(buffer: AudioBufferLike, profileId: string): Promise<StemBeatSlicerResult>;
+  /** `usedByStems` is the already decoded total (length*channels*4) so the drums copy can count against the 1.5 GiB budget. */
+  run(buffer: AudioBufferLike, profileId: string, usedByStems?: number): Promise<StemBeatSlicerResult>;
   /** Rejects the active run (CANCELLED) and terminates the worker. */
   cancel(): void;
   /** cancel() and refuse further runs. */
@@ -55,6 +59,14 @@ export function createAnalysisClient(createWorker: CreateAnalysisWorker = create
   let active: Active | null = null;
   let seq = 0;
   let disposed = false;
+  /** Bytes currently reserved for the in-flight drums copy; 0 if none. */
+  let reservedCopy = 0;
+
+  const dropReservation = () => {
+    if (reservedCopy <= 0) return;
+    releaseAnalysisCopy(reservedCopy);
+    reservedCopy = 0;
+  };
 
   const killWorker = () => {
     const w = worker;
@@ -73,6 +85,7 @@ export function createAnalysisClient(createWorker: CreateAnalysisWorker = create
   const settleActive = (err: AnalysisError) => {
     const a = active;
     active = null;
+    dropReservation();
     a?.reject(err);
   };
 
@@ -97,6 +110,7 @@ export function createAnalysisClient(createWorker: CreateAnalysisWorker = create
       const a = active;
       if (!a || msg.runId !== a.runId) return; // stale answer of an older run: discard
       active = null;
+      dropReservation();
       if (msg.type === "result") a.resolve(msg.result);
       else a.reject(new AnalysisError(msg.code, undefined));
     };
@@ -107,7 +121,7 @@ export function createAnalysisClient(createWorker: CreateAnalysisWorker = create
   };
 
   return {
-    run(buffer, profileId) {
+    run(buffer, profileId, usedByStems = 0) {
       if (disposed) return Promise.reject(new AnalysisError("DISPOSED"));
       // A newer run supersedes the active one: terminate so the old compute stops.
       if (active) {
@@ -120,12 +134,20 @@ export function createAnalysisClient(createWorker: CreateAnalysisWorker = create
       } catch (e) {
         return Promise.reject(e);
       }
+      const copyBytes = decodedBytesOf(buffer);
+      try {
+        // Reserve before the copy so a 1.5 GiB stem set cannot peak another ~460 MB.
+        reserveAnalysisCopy(copyBytes, usedByStems);
+        reservedCopy = copyBytes;
+      } catch (e) {
+        return Promise.reject(e);
+      }
       const runId = ++seq;
       return new Promise<StemBeatSlicerResult>((resolve, reject) => {
         active = { runId, resolve, reject };
-        const channels = copyChannels(buffer);
-        const req: AnalyzeRequest = { type: "analyze", runId, profileId, sampleRate: buffer.sampleRate, channels };
         try {
+          const channels = copyChannels(buffer);
+          const req: AnalyzeRequest = { type: "analyze", runId, profileId, sampleRate: buffer.sampleRate, channels };
           w.postMessage(req, channels.map((c) => c.buffer));
         } catch (e) {
           fail(w, new AnalysisError("WORKER_MESSAGE_ERROR", e instanceof Error ? e.message : undefined));
