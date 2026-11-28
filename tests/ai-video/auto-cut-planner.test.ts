@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   AUTO_CUT_LABELS,
   DEFAULT_SCENE_IDS_BY_LABEL,
+  MAX_AUTO_CUT_ASSET_DURATION_MS,
+  MAX_AUTO_CUT_ASSET_ID,
+  MAX_AUTO_CUT_SCENE_IDS,
+  MAX_AUTO_CUT_SCENES,
+  MAX_AUTO_CUT_SHOTS,
   autoCutInputFrom,
   autoCutPlanHash,
   planAutoCut,
@@ -479,6 +484,12 @@ describe("auto cut planner: sourceMode vis | pool | auto", () => {
       [{ id: "a", kind: "video", durationMs: 0 }],
       [{ id: "a", kind: "video", durationMs: 100 }, { id: "a", kind: "image", durationMs: 100 }],
       [null],
+      [{ id: "a".repeat(MAX_AUTO_CUT_ASSET_ID + 1), kind: "video", durationMs: 100 }],
+      [{ id: "clip\u200b", kind: "video", durationMs: 100 }],
+      [{ id: "clip\u0001", kind: "video", durationMs: 100 }],
+      [{ id: "clip\u202e", kind: "video", durationMs: 100 }],
+      [{ id: "ok", kind: "video", durationMs: MAX_AUTO_CUT_ASSET_DURATION_MS + 1 }],
+      [{ id: "ok", kind: "video", durationMs: 1e300 }],
     ];
     for (const p of bad) {
       const r = planAutoCut({ ...input, pool: p as AutoCutPoolAsset[] });
@@ -534,12 +545,18 @@ describe("auto cut planner: invalid input fails closed with typed errors", () =>
     expect(code({ ...good, sections: s.slice(0, -1) })).toBe("INVALID_INPUT");
     expect(code({ ...good, sections: [{ ...s[0]!, endTime: Number.NaN }, ...s.slice(1)] })).toBe("INVALID_INPUT");
     expect(code({ ...good, sections: [null, ...s.slice(1)] })).toBe("INVALID_INPUT");
+    expect(code({ ...good, sections: [{ ...s[0]!, index: -1 }, ...s.slice(1)] })).toBe("INVALID_INPUT");
+    expect(code({ ...good, sections: [{ ...s[0]!, index: s[1]!.index }, ...s.slice(1)] })).toBe("INVALID_INPUT");
+    expect(code({ ...good, sections: s.map((x, i) => (i === 0 ? x : { ...x, index: s[0]!.index })) })).toBe("INVALID_INPUT");
   });
 
   it("scene errors", () => {
     expect(code({ ...good, scenes: [{ startTime: 0, endTime: 1, energy: 2 }] })).toBe("INVALID_INPUT");
     expect(code({ ...good, scenes: [{ startTime: 0, endTime: 1, energy: Number.NaN }] })).toBe("INVALID_INPUT");
     expect(code({ ...good, scenes: [{ startTime: 2, endTime: 3, energy: 0.5 }, { startTime: 0, endTime: 1, energy: 0.5 }] })).toBe("INVALID_INPUT");
+    expect(code({ ...good, scenes: { startTime: 0, endTime: 1, energy: 0.5 } as never })).toBe("INVALID_INPUT");
+    const tooMany = Array.from({ length: MAX_AUTO_CUT_SCENES + 1 }, (_, i) => ({ startTime: i, endTime: i + 0.5, energy: 0.5 }));
+    expect(code({ ...good, scenes: tooMany })).toBe("INVALID_INPUT");
   });
 
   it("too short", () => {
@@ -566,6 +583,7 @@ describe("auto cut planner: invalid input fails closed with typed errors", () =>
       { timelineOffsetMs: 1.5 },
       { sceneIdsByLabel: { drop: [] } },
       { sceneIdsByLabel: { drop: ["nope"] } },
+      { sceneIdsByLabel: { drop: Array.from({ length: MAX_AUTO_CUT_SCENE_IDS + 1 }, () => "lexi") } },
     ];
     for (const o of bad) expect(code(good, o)).toBe("INVALID_OPTIONS");
   });
@@ -623,8 +641,14 @@ describe.skipIf(!mixAvailable)("auto cut planner: real full mix (local only, SBS
       expect(autoCutPlanHash(plan)).toBe(autoCutPlanHash(must(input, { rounding })));
       const sha = nodeCrypto ? nodeCrypto.createHash("sha256").update(JSON.stringify(plan)).digest("hex").slice(0, 16) : "n/a";
       lines.push(`rounding=${rounding} bpm=${slicer.bpm?.toFixed(2)} shots=${plan.shots.length} min=${plan.stats.minShotMs}ms max=${plan.stats.maxShotMs}ms hash=${autoCutPlanHash(plan)} sha256=${sha}`);
+      expect(plan.shots.length).toBe(481);
+      if (rounding === "nearest") expect(autoCutPlanHash(plan)).toBe("9d4f4b316f54375c");
+      if (rounding === "ceil") expect(autoCutPlanHash(plan)).toBe("9fac40487413ea4f");
       for (const s of plan.sections) {
-        const own = plan.shots.filter((x) => x.sectionIndex === s.sectionIndex);
+        // Window on the summary (not only sectionIndex), so a duplicate index cannot mix two sections.
+        const own = plan.shots.filter((x) => x.startMs >= s.startMs && x.endMs <= s.endMs);
+        expect(own.length).toBe(s.shotCount);
+        expect(own.every((x) => x.sectionIndex === s.sectionIndex)).toBe(true);
         const lensMs = own.map((x) => x.durationMs);
         lines.push(
           `  sec ${String(s.sectionIndex).padStart(2)} ${s.label.padEnd(9)} ${(s.startMs / 1000).toFixed(2).padStart(7)}-${(s.endMs / 1000).toFixed(2).padStart(7)}s cuts=${String(s.shotCount).padStart(3)} shot ms ${Math.min(...lensMs)}..${Math.max(...lensMs)}`,
@@ -636,4 +660,67 @@ describe.skipIf(!mixAvailable)("auto cut planner: real full mix (local only, SBS
     const p = must(input);
     expect(p.stats.shotCount).toBeGreaterThan(sec.sections.length);
   }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// Load and fail-closed speed (R1)
+// ---------------------------------------------------------------------------
+
+function beatGrid(duration: number, bpm: number, sectionCount: number, label: AutoCutLabel = "drop"): AutoCutInput {
+  const beat = 60 / bpm;
+  const beats: AutoCutInput["beats"][number][] = [];
+  for (let i = 0; ; i++) {
+    const t = i * beat;
+    if (t > duration + 1e-12) break;
+    beats.push({ time: t, beatPosition: (i % 4) + 1 });
+  }
+  if (beats.length > 0 && beats[beats.length - 1]!.time > duration) beats.pop();
+  const sections: AutoCutInput["sections"][number][] = [];
+  for (let i = 0; i < sectionCount; i++) {
+    const start = (i * duration) / sectionCount;
+    const end = ((i + 1) * duration) / sectionCount;
+    sections.push({ index: i, label, startTime: start, endTime: end });
+  }
+  if (sections.length > 0) {
+    sections[0]!.startTime = 0;
+    sections[sections.length - 1]!.endTime = duration;
+    for (let i = 1; i < sections.length; i++) sections[i]!.startTime = sections[i - 1]!.endTime;
+  }
+  return { duration, beatsPerBar: 4, beats, sections, scenes: [{ startTime: 0, endTime: duration, energy: 1 }] };
+}
+
+describe("auto cut planner: load and fail-closed speed", () => {
+  const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+  it("20 min at 200 BPM stays well under 1 s", () => {
+    const input = beatGrid(20 * 60, 200, 10);
+    const t0 = now();
+    const plan = must(input);
+    const ms = now() - t0;
+    expect(plan.shots.length).toBeGreaterThan(100);
+    expect(plan.shots.length).toBeLessThanOrEqual(MAX_AUTO_CUT_SHOTS);
+    expect(ms).toBeLessThan(1000);
+  });
+
+  it("too many shots and oversized scenes fail closed quickly", () => {
+    // Dense grid that would produce well over 20 000 shots (every beat, tiny minShot).
+    const input = beatGrid(400, 4000, 1);
+    expect(input.beats.length).toBeGreaterThan(MAX_AUTO_CUT_SHOTS);
+    const pool: AutoCutPoolAsset[] = Array.from({ length: 10_000 }, (_, i) => ({ id: `v-${i}`, kind: "video" as const, durationMs: 60_000 }));
+    const t0 = now();
+    const r = planAutoCut({ ...input, pool }, { fps: 240, minShotSec: 2 / 240, dropBeatEnergyThreshold: 0, sourceMode: "pool" });
+    const ms = now() - t0;
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.code).toBe("TOO_MANY_SHOTS");
+    expect(ms).toBeLessThan(1000);
+
+    const t1 = now();
+    const manyScenes = planAutoCut({
+      ...grid(SONG),
+      scenes: Array.from({ length: MAX_AUTO_CUT_SCENES + 1 }, (_, i) => ({ startTime: i, endTime: i + 0.25, energy: 0.5 })),
+    });
+    expect(manyScenes.ok).toBe(false);
+    if (!manyScenes.ok) expect(manyScenes.error.code).toBe("INVALID_INPUT");
+    expect(now() - t1).toBeLessThan(100);
+  });
 });

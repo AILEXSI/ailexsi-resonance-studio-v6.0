@@ -557,7 +557,8 @@ describe.skipIf(!mixAvailable)("applyAutoCut: real full mix (local only, SBS_MIX
         const plan = planOf(autoCutInputFrom(slicer, sec.sections, withPool ? POOL : undefined), { rounding });
         const s = sessionWith({ assets: [song.a, ...VIDEOS], clips: [song.c] });
         const t0 = s.project;
-        const r = applyAutoCut(s, plan);
+        // the song check is on: the real plan overshoots the song by less than one frame and must be accepted
+        const r = applyAutoCut(s, plan, { song: { assetId: "song", durationMs: songMs } });
         expect(r.error).toBeNull();
         expect(r.history.past.length).toBe(1);
         expect(applyUndo(r).project).toEqual(t0);

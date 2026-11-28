@@ -24,14 +24,24 @@
  *     Locked clips or clips with a linked A mate are refused (AUTOCUT_TARGET_LOCKED / _LINKED),
  *     so an A track is never touched.
  *
- * `updatedAt` is kept unless the caller passes `stamp` (no wall clock in here).
+ * Warnings (never a refusal, `summary.warnings`, typed, with a count):
+ *   - AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS: the V1 mute is per track, so audible user clips on V1 outside the range go silent.
+ *   - AUTOCUT_VIS_COVERED_BY_V1 / _V2: user clips on V1 or V2 hide a VIS shot (video wins over VIS in the picture).
+ *   - AUTOCUT_V1_UNDER_V2: a V2 clip is in front of a new V1 media shot.
+ *   - AUTOCUT_SONG_NOT_VERIFIED: the caller did not pass `song`, so the plan was not checked against the song.
+ *
+ * Song check (`options.song = { assetId, durationMs }`): the asset must exist (audio, not missing), its duration must match
+ * `song.durationMs` within one frame and the plan end (without `timelineOffsetMs`) may exceed the song by at most one frame.
+ *
+ * `updatedAt` is kept unless the caller passes `stamp` (ISO 8601, no wall clock in here).
  */
 
-import type { Clip, Project, Track, VisualizerEvent } from "../core/models";
-import { clipEndMs, clipIsLocked, sourceTimeAt, assetById, isVisualizerSceneId } from "../core/models";
+import type { Clip, MediaAsset, Project, Track, VisualizerEvent } from "../core/models";
+import { clipEndMs, clipIsLocked, sourceTimeAt, isVisualizerSceneId, FRAME_MS } from "../core/models";
 import { applyNormalizedFades } from "../core/fades";
 import { livingLinkedMate } from "../core/link";
-import { sanitizeVisualizerEvent } from "../core/project";
+import { sanitizeClip, sanitizeVisualizerEvent } from "../core/project";
+import { clipsOverlapMs } from "../core/transition";
 import { visualizerEventsOf, cuesOf } from "../core/visualizer";
 import type { AutoCutPlan, AutoCutShot } from "./autoCutPlanner";
 
@@ -39,6 +49,12 @@ import type { AutoCutPlan, AutoCutShot } from "./autoCutPlanner";
 export const AUTOCUT_SUPPORTED_PLAN_VERSIONS: readonly string[] = ["autocut-1.0.0"];
 export const AUTOCUT_ID_PREFIX = "ac_";
 export const AUTOCUT_MAX_SHOTS = 20_000;
+/** 24 h plus the 1200 s song cap of the planner: no shot may start or end after this. */
+export const AUTOCUT_MAX_TIME_MS = 24 * 60 * 60 * 1000 + 1200 * 1000;
+/** Asset ids are cut to this many characters in error messages. */
+export const AUTOCUT_MESSAGE_ID_CHARS = 64;
+const AUTOCUT_MAX_STAMP_CHARS = 40;
+const ISO_STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export type AutoCutApplyErrorCode =
   | "AUTOCUT_INVALID_PLAN"
@@ -48,7 +64,23 @@ export type AutoCutApplyErrorCode =
   | "AUTOCUT_TARGET_NOT_EMPTY"
   | "AUTOCUT_TARGET_LOCKED"
   | "AUTOCUT_TARGET_LINKED"
-  | "AUTOCUT_ID_COLLISION";
+  | "AUTOCUT_ID_COLLISION"
+  | "AUTOCUT_SONG_MISMATCH"
+  | "AUTOCUT_CLIP_NOT_SANITARY";
+
+export type AutoCutApplyWarningCode =
+  | "AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS"
+  | "AUTOCUT_VIS_COVERED_BY_V1"
+  | "AUTOCUT_VIS_COVERED_BY_V2"
+  | "AUTOCUT_V1_UNDER_V2"
+  | "AUTOCUT_SONG_NOT_VERIFIED";
+
+/** Not an error: the apply went through, but the user should know. `count` is the number of clips concerned (0 for none). */
+export interface AutoCutApplyWarning {
+  code: AutoCutApplyWarningCode;
+  count: number;
+  message: string;
+}
 
 export interface AutoCutApplyError {
   code: AutoCutApplyErrorCode;
@@ -60,8 +92,13 @@ export interface AutoCutApplyOptions {
   replaceExisting?: boolean;
   /** Mute V1 when placed video assets carry sound. Default true. */
   silenceMediaAudio?: boolean;
-  /** ISO time for `updatedAt`. Default: keep the project's value. */
+  /** ISO 8601 time (`2026-11-28T10:00:00Z`) for `updatedAt`. Default: keep the project's value. */
   stamp?: string;
+  /**
+   * The song the plan was made for. When given, apply refuses a stale plan (AUTOCUT_SONG_MISMATCH).
+   * When missing, apply works as before and returns the warning AUTOCUT_SONG_NOT_VERIFIED.
+   */
+  song?: { assetId: string; durationMs: number };
 }
 
 export interface AutoCutApplySummary {
@@ -74,7 +111,10 @@ export interface AutoCutApplySummary {
   cuesRemoved: number;
   clipsRemoved: number;
   clipsTrimmed: number;
+  /** Transitions dropped: their clip was removed, or a trimmed clip no longer covers the transition window. */
+  transitionsRemoved: number;
   v1Muted: boolean;
+  warnings: AutoCutApplyWarning[];
 }
 
 export type AutoCutProjectOutcome =
@@ -86,6 +126,23 @@ function fail(code: AutoCutApplyErrorCode, message: string): AutoCutProjectOutco
 }
 
 const isInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v);
+
+/** Id for an error message: control and bidi characters become `?`, cut to AUTOCUT_MESSAGE_ID_CHARS. */
+// eslint-disable-next-line no-control-regex
+const UNSAFE_MESSAGE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+export function safeIdForMessage(id: unknown): string {
+  const text = typeof id === "string" ? id : String(typeof id);
+  const cut = Array.from(text).slice(0, AUTOCUT_MESSAGE_ID_CHARS).join("").replace(UNSAFE_MESSAGE_CHARS, "?");
+  return text.length > cut.length ? `${cut}...` : cut;
+}
+
+/** Field by field equality of two clips, a missing key equals `undefined` (sanitizeClip writes optional keys as undefined). */
+function sameClip(a: Clip, b: Clip): boolean {
+  const ra = a as unknown as Record<string, unknown>;
+  const rb = b as unknown as Record<string, unknown>;
+  for (const k of new Set([...Object.keys(ra), ...Object.keys(rb)])) if (!Object.is(ra[k], rb[k])) return false;
+  return true;
+}
 
 /** Deterministic 32 bit tag over the shots (FNV-1a). */
 export function autoCutTag(shots: readonly AutoCutShot[]): string {
@@ -114,11 +171,14 @@ export function validateAutoCutPlan(project: Project, plan: AutoCutPlan): AutoCu
   if (!Array.isArray(plan.shots) || plan.shots.length === 0) return bad("plan has no shots");
   if (plan.shots.length > AUTOCUT_MAX_SHOTS) return bad("plan has too many shots");
   let prevEnd = -1;
+  const assets = new Map<string, MediaAsset>();
+  for (const a of project.assets) if (!assets.has(a.id)) assets.set(a.id, a);
   for (let i = 0; i < plan.shots.length; i++) {
     const s = plan.shots[i];
     if (!s || typeof s !== "object") return bad(`shot ${i} is invalid`);
     if (s.index !== i) return bad(`shot ${i} has a bad index`);
     if (!isInt(s.startMs) || !isInt(s.endMs) || s.startMs < 0 || s.endMs <= s.startMs) return bad(`shot ${i} has invalid times`);
+    if (s.startMs > AUTOCUT_MAX_TIME_MS || s.endMs > AUTOCUT_MAX_TIME_MS) return bad(`shot ${i} is outside the supported timeline range`);
     if (s.durationMs !== s.endMs - s.startMs) return bad(`shot ${i} has an inconsistent duration`);
     if (i > 0 && s.startMs !== prevEnd) return bad(`shot ${i} is not contiguous`);
     prevEnd = s.endMs;
@@ -133,15 +193,57 @@ export function validateAutoCutPlan(project: Project, plan: AutoCutPlan): AutoCu
       if (!isInt(src.sourceInMs) || !isInt(src.sourceOutMs) || src.sourceInMs < 0 || src.sourceOutMs <= src.sourceInMs) {
         return bad(`shot ${i} has an invalid source window`);
       }
+      if (src.sourceInMs > AUTOCUT_MAX_TIME_MS || src.sourceOutMs > AUTOCUT_MAX_TIME_MS) {
+        return bad(`shot ${i} has a source window outside the supported range`);
+      }
       if (src.sourceOutMs - src.sourceInMs !== s.durationMs) return bad(`shot ${i} source window does not match the shot length`);
-      const a = assetById(project, src.assetId);
-      if (!a || a.missing || a.kind !== src.kind) return bad(`shot ${i} asset ${src.assetId} is missing or has another kind`, "AUTOCUT_ASSET_MISSING");
-      if (src.kind === "video" && src.sourceOutMs > a.durationMs) return bad(`shot ${i} runs past the end of asset ${src.assetId}`);
+      const a = assets.get(src.assetId);
+      if (!a || a.missing || a.kind !== src.kind) {
+        return bad(`shot ${i} asset ${safeIdForMessage(src.assetId)} is missing or has another kind`, "AUTOCUT_ASSET_MISSING");
+      }
+      if (src.kind === "video" && src.sourceOutMs > a.durationMs) return bad(`shot ${i} runs past the end of asset ${safeIdForMessage(src.assetId)}`);
     } else {
       return bad(`shot ${i} has an unknown source kind`);
     }
   }
   return null;
+}
+
+/** Song check (QA N3). Needs a validated plan. Returns null when the plan fits the song. */
+function checkSong(project: Project, plan: AutoCutPlan, song: { assetId: string; durationMs: number }): AutoCutApplyError | null {
+  const mismatch = (message: string): AutoCutApplyError => ({ code: "AUTOCUT_SONG_MISMATCH", message });
+  const asset = project.assets.find((a) => a.id === song.assetId);
+  if (!asset || asset.missing || asset.kind !== "audio") {
+    return mismatch(`song asset ${safeIdForMessage(song.assetId)} is missing from the project or is not an audio asset`);
+  }
+  if (Math.abs(asset.durationMs - song.durationMs) > FRAME_MS) {
+    return mismatch(`song asset ${safeIdForMessage(song.assetId)} is ${asset.durationMs} ms long, the plan was made for ${song.durationMs} ms`);
+  }
+  const offset = (plan as { options?: { timelineOffsetMs?: unknown } }).options?.timelineOffsetMs;
+  if (!isInt(offset) || offset < 0 || offset > AUTOCUT_MAX_TIME_MS) {
+    return { code: "AUTOCUT_INVALID_PLAN", message: "plan options carry no valid timelineOffsetMs" };
+  }
+  const planEnd = plan.shots[plan.shots.length - 1]!.endMs - offset;
+  if (planEnd > song.durationMs + FRAME_MS) {
+    return mismatch(`the plan runs ${planEnd} ms but the song is only ${song.durationMs} ms long`);
+  }
+  return null;
+}
+
+/** Number of `clips` that overlap any of the sorted, non overlapping `[start, end)` intervals (binary search). */
+function countOverlapping(clips: readonly Clip[], starts: readonly number[], ends: readonly number[]): number {
+  let n = 0;
+  for (const c of clips) {
+    let lo = 0;
+    let hi = ends.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ends[mid]! > c.startMs) hi = mid;
+      else lo = mid + 1;
+    }
+    if (lo < ends.length && starts[lo]! < clipEndMs(c)) n += 1;
+  }
+  return n;
 }
 
 const overlaps = (aStart: number, aEnd: number, bStart: number, bEnd: number) => aStart < bEnd && aEnd > bStart;
@@ -153,11 +255,35 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
   if (typeof replaceExisting !== "boolean" || typeof silenceMediaAudio !== "boolean") {
     return fail("AUTOCUT_INVALID_OPTIONS", "replaceExisting and silenceMediaAudio must be booleans");
   }
-  if (options.stamp !== undefined && (typeof options.stamp !== "string" || !Number.isFinite(Date.parse(options.stamp)))) {
-    return fail("AUTOCUT_INVALID_OPTIONS", "stamp must be an ISO date string");
+  if (
+    options.stamp !== undefined &&
+    (typeof options.stamp !== "string" ||
+      options.stamp.length > AUTOCUT_MAX_STAMP_CHARS ||
+      !ISO_STAMP.test(options.stamp) ||
+      !Number.isFinite(Date.parse(options.stamp)))
+  ) {
+    return fail("AUTOCUT_INVALID_OPTIONS", "stamp must be an ISO 8601 date string like 2026-11-28T10:00:00Z");
+  }
+  const song = options.song;
+  if (song !== undefined) {
+    if (
+      !song ||
+      typeof song !== "object" ||
+      typeof song.assetId !== "string" ||
+      song.assetId.length === 0 ||
+      !isInt(song.durationMs) ||
+      song.durationMs <= 0 ||
+      song.durationMs > AUTOCUT_MAX_TIME_MS
+    ) {
+      return fail("AUTOCUT_INVALID_OPTIONS", "song must be { assetId, durationMs } with a positive integer duration");
+    }
   }
   const invalid = validateAutoCutPlan(project, plan);
   if (invalid) return { ok: false, error: invalid };
+  if (song) {
+    const stale = checkSong(project, plan, song);
+    if (stale) return { ok: false, error: stale };
+  }
 
   const shots = plan.shots;
   const rs = shots[0]!.startMs;
@@ -181,8 +307,8 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
   }
   if (replaceExisting) {
     for (const c of v1Hits) {
-      if (clipIsLocked(c)) return fail("AUTOCUT_TARGET_LOCKED", `V1 clip ${c.id} is locked`);
-      if (livingLinkedMate(project, c.id)) return fail("AUTOCUT_TARGET_LINKED", `V1 clip ${c.id} has a linked A clip, unlink or remove it first`);
+      if (clipIsLocked(c)) return fail("AUTOCUT_TARGET_LOCKED", `V1 clip ${safeIdForMessage(c.id)} is locked`);
+      if (livingLinkedMate(project, c.id)) return fail("AUTOCUT_TARGET_LINKED", `V1 clip ${safeIdForMessage(c.id)} has a linked A clip, unlink or remove it first`);
     }
   }
 
@@ -193,6 +319,7 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
   let clipsRemoved = 0;
   let clipsTrimmed = 0;
   const removedClipIds = new Set<string>();
+  const trimmedClipIds = new Set<string>();
   if (replaceExisting && v1Hits.length > 0) {
     const hit = new Set(v1Hits.map((c) => c.id));
     const out: Clip[] = [];
@@ -208,7 +335,7 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
       }
       if (end > re) {
         const rightId = `${c.id}~r`;
-        if (existingClipIds.has(rightId)) return fail("AUTOCUT_ID_COLLISION", `clip id ${rightId} already exists`);
+        if (existingClipIds.has(rightId)) return fail("AUTOCUT_ID_COLLISION", `clip id ${safeIdForMessage(rightId)} already exists`);
         pieces.push(
           applyNormalizedFades({
             ...c,
@@ -224,6 +351,7 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
         removedClipIds.add(c.id);
       } else {
         clipsTrimmed += 1;
+        trimmedClipIds.add(c.id);
         out.push(...pieces);
       }
     }
@@ -248,7 +376,7 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
       if (e.startMs < rs && rs - e.startMs >= 1) pieces.push({ ...e, durationMs: rs - e.startMs });
       if (end > re && end - re >= 1) {
         const rightId = e.startMs < rs ? `${e.id}~r` : e.id;
-        if (rightId !== e.id && existingEventIds.has(rightId)) return fail("AUTOCUT_ID_COLLISION", `VIS event id ${rightId} already exists`);
+        if (rightId !== e.id && existingEventIds.has(rightId)) return fail("AUTOCUT_ID_COLLISION", `VIS event id ${safeIdForMessage(rightId)} already exists`);
         pieces.push({ ...e, id: rightId, startMs: re, durationMs: end - re });
       }
       if (pieces.length === 0) visEventsRemoved += 1;
@@ -269,20 +397,22 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
   const newClips: Clip[] = [];
   const newEvents: VisualizerEvent[] = [];
   let muteV1 = false;
+  const assetsById = new Map<string, MediaAsset>();
+  for (const a of project.assets) if (!assetsById.has(a.id)) assetsById.set(a.id, a);
   for (const s of shots) {
     const src = s.source;
     if (src.kind === "vis") {
       const id = `${AUTOCUT_ID_PREFIX}ve_${tag}_${s.index}`;
-      if (taken.has(id)) return fail("AUTOCUT_ID_COLLISION", `VIS event id ${id} already exists`);
+      if (taken.has(id)) return fail("AUTOCUT_ID_COLLISION", `VIS event id ${safeIdForMessage(id)} already exists`);
       taken.add(id);
       const ev = sanitizeVisualizerEvent({ id, sceneId: src.sceneId, startMs: s.startMs, durationMs: s.durationMs });
       if (!ev || ev.startMs !== s.startMs || ev.durationMs !== s.durationMs) return fail("AUTOCUT_INVALID_PLAN", `shot ${s.index} is not a valid VIS event`);
       newEvents.push(ev);
     } else {
       const id = `${AUTOCUT_ID_PREFIX}clip_${tag}_${s.index}`;
-      if (taken.has(id)) return fail("AUTOCUT_ID_COLLISION", `clip id ${id} already exists`);
+      if (taken.has(id)) return fail("AUTOCUT_ID_COLLISION", `clip id ${safeIdForMessage(id)} already exists`);
       taken.add(id);
-      newClips.push({
+      const built: Clip = {
         id,
         assetId: src.assetId,
         trackId: "V1",
@@ -294,8 +424,14 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
         fadeInMs: 0,
         fadeOutMs: 0,
         rate: 1,
-      });
-      if (src.kind === "video" && assetById(project, src.assetId)?.hasAudio !== false) muteV1 = true;
+      };
+      // Same sanitizer as project load. A clip that would change on load is never written (fail closed).
+      const clean = sanitizeClip(built);
+      if (!clean || !sameClip(clean, built)) {
+        return fail("AUTOCUT_CLIP_NOT_SANITARY", `shot ${s.index} would not survive the project load sanitizer`);
+      }
+      newClips.push(built);
+      if (src.kind === "video" && assetsById.get(src.assetId)?.hasAudio !== false) muteV1 = true;
     }
   }
 
@@ -317,7 +453,64 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
     }
   }
 
-  const transitions = (project.transitions ?? []).filter((t) => !removedClipIds.has(t.sourceAClipId) && !removedClipIds.has(t.sourceBClipId));
+  // Transitions: drop those of removed clips. A trimmed clip keeps its id, so its transition must still lie fully inside
+  // the overlap of its pair, otherwise it would blend a clip that is no longer on screen. Such a transition is dropped.
+  const clipsNow = new Map(clips.map((c) => [c.id, c] as const));
+  const transitions = (project.transitions ?? []).filter((t) => {
+    if (removedClipIds.has(t.sourceAClipId) || removedClipIds.has(t.sourceBClipId)) return false;
+    if (!trimmedClipIds.has(t.sourceAClipId) && !trimmedClipIds.has(t.sourceBClipId)) return true;
+    const a = clipsNow.get(t.sourceAClipId);
+    const b = clipsNow.get(t.sourceBClipId);
+    if (!a || !b) return false;
+    const overlap = clipsOverlapMs(a, b);
+    return !!overlap && t.startMs >= overlap.startMs && t.startMs + Math.max(0, t.durationMs) <= overlap.startMs + overlap.durationMs;
+  });
+  const transitionsRemoved = (project.transitions ?? []).length - transitions.length;
+
+  // Warnings (typed, never a refusal).
+  const warnings: AutoCutApplyWarning[] = [];
+  const shown = (c: Clip) => c.enabled !== false;
+  if (v1Muted) {
+    const outside = clips.filter((c) => {
+      if (c.trackId !== "V1" || !shown(c) || c.gain <= 0) return false;
+      const a = assetsById.get(c.assetId);
+      return !!a && a.kind === "video" && a.hasAudio !== false;
+    }).length;
+    if (outside > 0) {
+      warnings.push({
+        code: "AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS",
+        count: outside,
+        message: `muting V1 also silences ${outside} audible V1 clip(s) outside the Auto-Cut range, use silenceMediaAudio: false to keep them audible`,
+      });
+    }
+  }
+  if (visShots.length > 0) {
+    const starts = visShots.map((s) => s.startMs);
+    const ends = visShots.map((s) => s.endMs);
+    const own = (c: Clip) => !isAutoCutId(c.id) && shown(c);
+    const underV1 = countOverlapping(clips.filter((c) => c.trackId === "V1" && own(c)), starts, ends);
+    if (underV1 > 0) {
+      warnings.push({ code: "AUTOCUT_VIS_COVERED_BY_V1", count: underV1, message: `${underV1} V1 clip(s) cover VIS shots, the picture there is the clip, not the VIS event` });
+    }
+    const underV2 = countOverlapping(clips.filter((c) => c.trackId === "V2" && own(c)), starts, ends);
+    if (underV2 > 0) {
+      warnings.push({ code: "AUTOCUT_VIS_COVERED_BY_V2", count: underV2, message: `${underV2} V2 clip(s) cover VIS shots, the picture there is the clip, not the VIS event` });
+    }
+  }
+  if (mediaShots.length > 0) {
+    const over = countOverlapping(
+      clips.filter((c) => c.trackId === "V2" && shown(c)),
+      mediaShots.map((s) => s.startMs),
+      mediaShots.map((s) => s.endMs),
+    );
+    if (over > 0) {
+      warnings.push({ code: "AUTOCUT_V1_UNDER_V2", count: over, message: `${over} V2 clip(s) are in front of new V1 media shots and hide them` });
+    }
+  }
+  if (!song) {
+    warnings.push({ code: "AUTOCUT_SONG_NOT_VERIFIED", count: 0, message: "no song was passed, the plan was not checked against the song" });
+  }
+
   const visualizer =
     visShots.length > 0
       ? { ...project.visualizer, enabled: true, muted: false, events: mergedEvents, cues }
@@ -343,7 +536,9 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
       cuesRemoved,
       clipsRemoved,
       clipsTrimmed,
+      transitionsRemoved,
       v1Muted,
+      warnings,
     },
   };
 }

@@ -10,15 +10,22 @@ Anwenden auf die Timeline (ein Undo-Schritt) und der Song auf A1 folgen in PR-B 
 
 `planAutoCut(input, options?)` gibt `{ ok: true, plan }` oder `{ ok: false, error: { code, message } }` zurueck.
 Es wirft nie. Fehlercodes: `INVALID_INPUT`, `INVALID_OPTIONS`, `INVALID_POOL`, `POOL_EMPTY`, `NO_BEATS`,
-`NO_SECTIONS`, `TOO_SHORT`. `autoCutInputFrom(slicerResult, sections, pool?)` baut die Eingabe aus den
-bestehenden Ergebnissen. `autoCutPlanHash(plan)` liefert einen Hash fuer Determinismus-Pruefungen.
+`NO_SECTIONS`, `TOO_SHORT`, `TOO_MANY_SHOTS` (mehr als 20 000 Schnitte). `autoCutInputFrom(slicerResult,
+sections, pool?)` baut die Eingabe aus den bestehenden Ergebnissen. `autoCutPlanHash(plan)` liefert einen
+Hash fuer Determinismus-Pruefungen (Lane a ist FNV-1a, Lane b eine eigene Mischung, nicht kryptografisch).
+Grenzen: hoechstens 4096 Szenen, 64 Eintraege pro `sceneIdsByLabel` Override, Pool-Asset-ID hoechstens
+256 Zeichen ohne Steuer-, Bidi- oder Nullbreite-Zeichen, Asset-Dauer hoechstens 24 h. `section.index`
+muss eindeutig und nicht negativ sein.
 
 ## Regeln
 
 - Jeder innere Schnitt liegt exakt auf einem Beat (vor der Frame-Rundung). Innere Abschnittsgrenzen werden
   zuerst auf den naechsten Beat gelegt. Nur 0 und das Songende sind keine Beats.
 - Kein Schnitt kreuzt eine Abschnittsgrenze. Abschnitte unter der Mindestlaenge werden vom Nachbarn
-  aufgenommen (Warnung `SECTION_ABSORBED`).
+  aufgenommen (Warnung `SECTION_ABSORBED`). Innere Grenzen rasten vorher auf den naechsten Beat ein
+  (bei Gleichstand der fruehere). Dadurch kann ein Abschnitt unter 0,4 s auf bis zu einen halben Beat
+  aufgeweitet werden, statt absorbiert zu werden. `SECTION_ABSORBED` greift nur, wenn Anfang und Ende
+  auf denselben Beat fallen oder die eingerasteten Grenzen naeher als die Mindestlaenge liegen.
 - Keine Luecken, keine Ueberlappung: Nachbarn teilen genau einen Grenzwert, jede Grenze wird einmal aus der
   absoluten Zeit gerundet. VIS Events ueberlappen nie (`visualizerEventAt` nimmt den ersten Treffer).
 - Mindestlaenge eines Schnitts 0,4 s, geprueft auf den gerundeten Frames.
@@ -110,6 +117,48 @@ abgelehnt, damit nie eine A Spur angefasst wird.
 
 Die Export Planung (`jobFromProject`) deckt die ganze Songlaenge ab. Die Tests pruefen an jedem Schnittpunkt (und 1 ms davor
 und danach) die Bildquelle und dass kein Frame schwarz ist. Der Export Pfad selbst ist unveraendert.
+
+### Pruefung gegen Zeitbereich und Lade Sanitizer
+
+- Kein Schnitt darf vor 0 oder nach 24 h + 1200 s liegen (Start, Ende, Quellfenster). Sonst `AUTOCUT_INVALID_PLAN`, nichts wird geschrieben.
+- Jeder neue V1 Clip geht durch `sanitizeClip` aus `core/project.ts` (exportiert, gleiche Regeln wie beim Laden). Ist das Ergebnis
+  nicht identisch mit dem gebauten Clip, bricht Apply mit `AUTOCUT_CLIP_NOT_SANITARY` ab.
+- Asset IDs aus dem Plan stehen in Fehlermeldungen nur auf 64 Zeichen gekuerzt, Steuer und Bidi Zeichen werden zu `?`.
+- `stamp` muss ISO 8601 sein (`2026-11-28T10:00:00Z`, hoechstens 40 Zeichen) und wird mit `Date.parse` geprueft.
+
+### Song Pruefung (`options.song`)
+
+`applyAutoCut(session, plan, { song: { assetId, durationMs } })`. Mit `song` verweigert Apply einen veralteten Plan mit
+`AUTOCUT_SONG_MISMATCH`, wenn das Asset im Projekt fehlt (oder `missing` oder nicht Audio ist), seine Dauer um mehr als einen Frame
+(1000/30 ms) von `song.durationMs` abweicht, oder das Plan Ende (ohne `timelineOffsetMs`) mehr als einen Frame ueber dem Songende liegt.
+Der echte Song laeuft um 7 ms ueber, das bleibt erlaubt. Ohne `song` laeuft Apply wie bisher und meldet die Warnung
+`AUTOCUT_SONG_NOT_VERIFIED`. PR-C reicht den Song durch.
+
+### Warnungen (`summary.warnings`, nie eine Ablehnung)
+
+Jede Warnung hat `code`, `count` (Anzahl Clips) und `message`. Die Session zeigt Warnungen mit Anzahl im Status Text.
+
+| Code | Wann |
+| --- | --- |
+| `AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS` | V1 wird stumm geschaltet und es gibt hoerbare Video Clips mit Ton auf V1 ausserhalb des Bereichs |
+| `AUTOCUT_VIS_COVERED_BY_V1` / `_V2` | VIS Schnitte liegen unter eigenen aktiven Clips auf V1 oder V2 (Video gewinnt gegen VIS im Bild) |
+| `AUTOCUT_V1_UNDER_V2` | aktive V2 Clips liegen vor neuen V1 Medien Schnitten und verdecken sie |
+| `AUTOCUT_SONG_NOT_VERIFIED` | `song` wurde nicht uebergeben |
+
+**Nebenwirkung des Standard Mute:** der Mute gilt fuer die ganze Spur V1, nicht nur fuer den Auto-Cut Bereich. Ein eigener V1 Clip
+mit Ton ausserhalb des Bereichs wird im Export stumm. Der Standard bleibt (Entscheidung offen), `silenceMediaAudio: false`
+schaltet den Mute ab, und die Warnung nennt die Zahl der betroffenen Clips.
+
+### Transitions an gekuerzten Randclips
+
+Ein gekuerzter Clip behaelt seine ID, also auch seine Transitions. Eine Transition bleibt nur, wenn ihr Fenster nach dem Kuerzen noch
+komplett in der Ueberlappung ihrer beiden Clips liegt. Sonst wuerde der Export einen Clip blenden, der an dieser Stelle nicht mehr
+im Bild ist. Solche Transitions entfallen im selben Undo Schritt (`summary.transitionsRemoved`, zusammen mit denen entfernter Clips).
+
+### Geteilte IDs (`~r`)
+
+Teilt ein erneutes `replaceExisting` einen schon geteilten Clip, entsteht `X~r~r`, danach `X~r~r~r`. Das bleibt so: die IDs sind
+eindeutig, deterministisch und kollisionsgeprueft, und eine andere Schreibweise haette bereits QA geprueftes Verhalten geaendert.
 
 ## PR-C: Bedienung im Labor (Song auf A1 und Auto-Cut Knopf)
 

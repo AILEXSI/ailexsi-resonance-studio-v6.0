@@ -1018,7 +1018,9 @@ export function applyAutoCut(session: Session, plan: AutoCutPlan, options: AutoC
   if (!result.ok) return { ...session, error: `${result.error.code}: ${result.error.message}` };
   const { summary } = result;
   const parts = [`${summary.clipsAdded} clips`, `${summary.visEventsAdded} VIS events`];
-  return withHistory(session, result.project, `Auto-Cut applied (${parts.join(", ")})`);
+  const warned = summary.warnings.filter((w) => w.count > 0).map((w) => `${w.code}:${w.count}`);
+  const note = warned.length > 0 ? `, warnings ${warned.join(" ")}` : "";
+  return withHistory(session, result.project, `Auto-Cut applied (${parts.join(", ")}${note})`);
 }
 
 function selectedVisEvent(session: Session) {
