@@ -1141,6 +1141,7 @@ export interface WavHeaderInfo {
  * reject a too long WAV before allocating or decoding anything.
  * `head` is a prefix of the file, `totalBytes` the full file size. Throws a clear
  * Error when the header is invalid or does not end inside the prefix.
+ * Chunks are scanned in any order (fmt may follow data), in a bounded loop, fail closed.
  */
 export function readWavHeader(head: Uint8Array, totalBytes: number = head.length): WavHeaderInfo {
   if (head == null || head.length < 12) throw new Error("not a RIFF/WAVE file");
@@ -1151,7 +1152,7 @@ export function readWavHeader(head: Uint8Array, totalBytes: number = head.length
   let off = 12;
   let fmt: { format: number; channels: number; sampleRate: number; bits: number } | null = null;
   let data: { offset: number; size: number } | null = null;
-  while (off + 8 <= head.length && !data) {
+  while (off + 8 <= head.length) {
     const id = tag(off);
     let size = dv.getUint32(off + 4, true);
     const body = off + 8;
@@ -1171,7 +1172,6 @@ export function readWavHeader(head: Uint8Array, totalBytes: number = head.length
       if (size === 0xffffffff || body + size > totalBytes) size = totalBytes - body;
       if (size < 0) throw new Error("invalid data chunk size");
       data = { offset: body, size };
-      break;
     }
     const next = body + size + (size % 2);
     if (next <= off) throw new Error("invalid chunk size");
