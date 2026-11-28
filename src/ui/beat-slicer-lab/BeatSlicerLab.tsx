@@ -13,8 +13,16 @@ import {
   DEFAULT_LAB_PROFILE,
   LAB_PROFILES,
   MAX_BASS_OFFSET_MS,
+  MAX_DECODED_BYTES_TOTAL,
+  MAX_STEM_FILE_BYTES,
+  STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_ROLES,
   STEM_ROLE_LABELS,
+  STEM_TOO_MANY_MESSAGE,
+  assertFitsRemaining,
+  assertStemDuration,
+  decodedBytesOf,
+  decodedBytesOfStems,
   buildClickEvents,
   buildDisplayMarkers,
   buildSceneRows,
@@ -22,8 +30,8 @@ import {
   createAnalysisCache,
   formatTime,
   guessStemRole,
+  planStemImport,
   rangeInView,
-  runLabPipelineAsync,
   scheduleClicks,
   validateStems,
   viewWindow,
@@ -31,6 +39,8 @@ import {
   type MarkerMode,
   type StemRole,
 } from "./labModel.ts";
+import { createAnalysisClient, type AnalysisClient, type CreateAnalysisWorker } from "./analysisClient.ts";
+import { AnalysisError } from "./analysisProtocol.ts";
 import {
   createLabPlayer,
   decodeStemFile,
@@ -47,8 +57,11 @@ export interface BeatSlicerLabProps {
   decode?: StemDecoder;
   /** Injectable for tests; default creates a browser AudioContext on first play. */
   audioContextFactory?: LabAudioContextFactory;
-  /** Injectable for tests; default yields with setTimeout(0) before the analysis. */
-  schedule?: (fn: () => void) => void;
+  /**
+   * Injectable for tests; default creates the module Web Worker. There is no
+   * main thread fallback: without a Worker the analysis shows an error.
+   */
+  createWorker?: CreateAnalysisWorker;
 }
 
 const WAVE_BINS = 1200;
@@ -64,16 +77,16 @@ const VIEW_SPANS: readonly { id: string; label: string; span: number | null }[] 
 
 let stemSeq = 0;
 
-export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, schedule }: BeatSlicerLabProps) {
+export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, createWorker }: BeatSlicerLabProps) {
   if (!open) return null;
-  return <BeatSlicerLabBody onClose={onClose} decode={decode} audioContextFactory={audioContextFactory} schedule={schedule} />;
+  return <BeatSlicerLabBody onClose={onClose} decode={decode} audioContextFactory={audioContextFactory} createWorker={createWorker} />;
 }
 
 function BeatSlicerLabBody({
   onClose,
   decode,
   audioContextFactory,
-  schedule,
+  createWorker,
 }: Omit<BeatSlicerLabProps, "open"> & { decode: StemDecoder }) {
   const [stems, setStems] = useState<LabStem[]>([]);
   const [profileId, setProfileId] = useState(DEFAULT_LAB_PROFILE);
@@ -87,10 +100,20 @@ function BeatSlicerLabBody({
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [viewId, setViewId] = useState("all");
+  const [stemLimitWarning, setStemLimitWarning] = useState<string | null>(null);
 
   const cacheRef = useRef(createAnalysisCache());
   const playerRef = useRef<LabPlayer | null>(null);
+  const clientRef = useRef<AnalysisClient | null>(null);
   const runIdRef = useRef(0);
+  const stemsRef = useRef<LabStem[]>([]);
+  /** Synchronous source of truth for the stem list; state mirrors it for rendering. */
+  const commitStems = useCallback((fn: (cur: LabStem[]) => LabStem[]) => {
+    const next = fn(stemsRef.current);
+    stemsRef.current = next;
+    setStems(next);
+  }, []);
+  const decodeChainRef = useRef(Promise.resolve());
 
   const validation = useMemo(() => validateStems(stems), [stems]);
   const drums = validation.drums;
@@ -99,6 +122,10 @@ function BeatSlicerLabBody({
     return () => {
       playerRef.current?.dispose();
       playerRef.current = null;
+      // Lab closed or unmounted: terminate the analysis worker, drop the run.
+      runIdRef.current += 1;
+      clientRef.current?.dispose();
+      clientRef.current = null;
     };
   }, []);
 
@@ -106,28 +133,76 @@ function BeatSlicerLabBody({
     (files: FileList | File[]) => {
       const list = Array.from(files);
       if (list.length === 0) return;
-      const added: LabStem[] = list.map((f) => ({
-        id: `stem-${++stemSeq}`,
-        name: f.name,
-        role: guessStemRole(f.name),
-        status: "decoding",
-        buffer: null,
-        error: null,
-        inMix: false,
-      }));
-      setStems((s) => [...s, ...added]);
-      list.forEach((file, i) => {
-        const id = added[i].id;
-        decode(file).then(
-          (buffer) => setStems((s) => s.map((x) => (x.id === id ? { ...x, status: "ready", buffer } : x))),
-          (err: unknown) =>
-            setStems((s) =>
-              s.map((x) => (x.id === id ? { ...x, status: "error", error: err instanceof Error ? err.message : String(err) } : x)),
-            ),
-        );
+      const plan = planStemImport(stemsRef.current.length, list);
+      setStemLimitWarning(plan.overflow.length > 0 ? STEM_TOO_MANY_MESSAGE : null);
+      const added: LabStem[] = [];
+      const toDecode: { id: string; file: File }[] = [];
+      for (const f of plan.accepted) {
+        const id = `stem-${++stemSeq}`;
+        if (f.size > MAX_STEM_FILE_BYTES) {
+          added.push({
+            id,
+            name: f.name,
+            role: guessStemRole(f.name),
+            status: "error",
+            buffer: null,
+            error: STEM_FILE_TOO_LARGE_MESSAGE,
+            inMix: false,
+          });
+        } else {
+          added.push({
+            id,
+            name: f.name,
+            role: guessStemRole(f.name),
+            status: "decoding",
+            buffer: null,
+            error: null,
+            inMix: false,
+          });
+          toDecode.push({ id, file: f });
+        }
+      }
+      if (plan.appendOverflowRows) {
+        for (const f of plan.overflow) {
+          added.push({
+            id: `stem-${++stemSeq}`,
+            name: f.name,
+            role: guessStemRole(f.name),
+            status: "error",
+            buffer: null,
+            error: STEM_TOO_MANY_MESSAGE,
+            inMix: false,
+          });
+        }
+      }
+      if (added.length === 0) return;
+      commitStems((cur) => [...cur, ...added]);
+      if (toDecode.length === 0) return;
+      decodeChainRef.current = decodeChainRef.current.then(async () => {
+        for (const item of toDecode) {
+          // R3: a stem removed while it waited in the queue is never decoded.
+          if (!stemsRef.current.some((x) => x.id === item.id)) continue;
+          try {
+            const remaining = MAX_DECODED_BYTES_TOTAL - decodedBytesOfStems(stemsRef.current);
+            const buffer = await decode(item.file, { remainingBytes: remaining });
+            if (!stemsRef.current.some((x) => x.id === item.id)) continue; // removed during decode: drop the buffer
+            assertStemDuration(buffer);
+            // R2: total decoded budget, authoritative check on the real buffer.
+            assertFitsRemaining(MAX_DECODED_BYTES_TOTAL - decodedBytesOfStems(stemsRef.current), decodedBytesOf(buffer));
+            commitStems((cur) => cur.map((x) => (x.id === item.id ? { ...x, status: "ready" as const, buffer, error: null } : x)));
+          } catch (err: unknown) {
+            commitStems((cur) =>
+              cur.map((x) =>
+                x.id === item.id
+                  ? { ...x, status: "error" as const, buffer: null, error: err instanceof Error ? err.message : String(err) }
+                  : x,
+              ),
+            );
+          }
+        }
       });
     },
-    [decode],
+    [decode, commitStems],
   );
 
   const stopPlayback = useCallback(() => {
@@ -140,6 +215,10 @@ function BeatSlicerLabBody({
       if (!drums || !drums.buffer) return;
       const cached = cacheRef.current.get(drums.id, pid);
       if (cached) {
+        // A cached result also supersedes a run that is still in flight.
+        runIdRef.current += 1;
+        clientRef.current?.cancel();
+        setAnalyzing(false);
         setResult(cached);
         setAnalysisError(null);
         return;
@@ -148,49 +227,69 @@ function BeatSlicerLabBody({
       const stemId = drums.id;
       setAnalyzing(true);
       setAnalysisError(null);
-      runLabPipelineAsync(drums.buffer, pid, schedule).then(
+      if (!clientRef.current) clientRef.current = createAnalysisClient(createWorker);
+      clientRef.current.run(drums.buffer, pid).then(
         (r) => {
-          cacheRef.current.set(stemId, pid, r);
+          // Stale run (newer analysis, drums change, close): never shown, never cached.
           if (runIdRef.current !== runId) return;
+          cacheRef.current.set(stemId, pid, r);
           setResult(r);
           setAnalyzing(false);
         },
         (err: unknown) => {
           if (runIdRef.current !== runId) return;
+          if (err instanceof AnalysisError && (err.code === "CANCELLED" || err.code === "DISPOSED")) return;
+          // Fail closed: typed German error, no partial result.
+          setResult(null);
           setAnalysisError(err instanceof Error ? err.message : String(err));
           setAnalyzing(false);
         },
       );
     },
-    [drums, schedule],
+    [drums, createWorker],
   );
 
-  // A different drums stem invalidates the shown result.
+  const cancelAnalysis = () => {
+    runIdRef.current += 1;
+    clientRef.current?.cancel();
+    setAnalyzing(false);
+  };
+
+  // A different drums stem (including A to B in one update) invalidates the shown result.
   const drumsId = drums?.id ?? null;
   useEffect(() => {
-    setResult((r) => (r && drumsId ? r : null));
+    setResult(null);
+    setAnalyzing(false);
+    setAnalysisError(null);
+    runIdRef.current += 1;
+    clientRef.current?.cancel();
     if (!drumsId) cacheRef.current.clear();
   }, [drumsId]);
 
   const setRole = (id: string, role: StemRole) => {
     stopPlayback();
     cacheRef.current.clear();
-    setResult(null);
-    setStems((s) => s.map((x) => (x.id === id ? { ...x, role } : x)));
+    commitStems((cur) =>
+      cur.map((x) => {
+        if (x.id === id) return { ...x, role };
+        if (role === "drums" && x.role === "drums") return { ...x, role: "other" as const };
+        return x;
+      }),
+    );
   };
   const removeStem = (id: string) => {
     stopPlayback();
-    setStems((s) => s.filter((x) => x.id !== id));
+    commitStems((cur) => cur.filter((x) => x.id !== id));
     if (drums?.id === id) {
       cacheRef.current.clear();
       setResult(null);
     }
   };
-  const toggleMix = (id: string) => setStems((s) => s.map((x) => (x.id === id ? { ...x, inMix: !x.inMix } : x)));
+  const toggleMix = (id: string) => commitStems((cur) => cur.map((x) => (x.id === id ? { ...x, inMix: !x.inMix } : x)));
 
   const changeProfile = (pid: string) => {
     setProfileId(pid);
-    if (result) {
+    if (result || analyzing) {
       stopPlayback();
       analyze(pid);
     }
@@ -326,6 +425,11 @@ function BeatSlicerLabBody({
             <span className={validation.ok ? "beat-lab-ok" : "beat-lab-warn"} data-testid="beat-lab-validation" data-code={validation.code}>
               {validation.message}
             </span>
+            {stemLimitWarning ? (
+              <span className="beat-lab-warn" data-testid="beat-lab-stem-limit">
+                {stemLimitWarning}
+              </span>
+            ) : null}
           </div>
           {stems.length > 0 ? (
             <table className="beat-lab-stem-table">
@@ -393,6 +497,16 @@ function BeatSlicerLabBody({
           <button type="button" className="primary" data-testid="beat-lab-analyze" disabled={!validation.ok || analyzing} onClick={() => analyze(profileId)}>
             {analyzing ? "Analyse laeuft ..." : "Analysieren"}
           </button>
+          {analyzing ? (
+            <button type="button" data-testid="beat-lab-cancel" onClick={cancelAnalysis}>
+              Abbrechen
+            </button>
+          ) : null}
+          {analyzing ? (
+            <span className="beat-lab-ok" data-testid="beat-lab-analyzing-note">
+              Analyse im Hintergrund, die Oberflaeche bleibt bedienbar.
+            </span>
+          ) : null}
           <fieldset className="beat-lab-mode">
             <legend>Marker</legend>
             <label>
@@ -552,3 +666,5 @@ function BeatSlicerLabBody({
     </div>
   );
 }
+
+export default BeatSlicerLab;
