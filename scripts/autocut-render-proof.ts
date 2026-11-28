@@ -20,6 +20,7 @@ import { deriveSectionsAndPlan } from "../src/ui/beat-slicer-lab/labModel";
 
 const qs = new URLSearchParams(location.search);
 const RECEIVE = "http://127.0.0.1:" + (qs.get("receive") || "18788");
+const TOKEN = qs.get("t") || "";
 const AUDIO = qs.get("audio") || "/media/mix.wav";
 const VARIANT = qs.get("variant") || "vis";
 const WIDTH = Number(qs.get("width") || 640);
@@ -32,7 +33,9 @@ const out = document.getElementById("out") || document.body;
 
 async function post(path: string, body: BodyInit, type = "application/json") {
   try {
-    await fetch(RECEIVE + path, { method: "POST", headers: { "content-type": type }, body });
+    const u = new URL(path, RECEIVE);
+    u.searchParams.set("t", TOKEN);
+    await fetch(u.href, { method: "POST", headers: { "content-type": type, "x-autocut-token": TOKEN }, body });
   } catch {
     /* receiver gone */
   }
