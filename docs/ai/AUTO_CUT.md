@@ -110,3 +110,21 @@ abgelehnt, damit nie eine A Spur angefasst wird.
 
 Die Export Planung (`jobFromProject`) deckt die ganze Songlaenge ab. Die Tests pruefen an jedem Schnittpunkt (und 1 ms davor
 und danach) die Bildquelle und dass kein Frame schwarz ist. Der Export Pfad selbst ist unveraendert.
+
+## PR-C: Bedienung im Labor (Song auf A1 und Auto-Cut Knopf)
+
+Im Beat Slicer Labor gibt es unter den Abschnitten den Knopf **Auto-Cut**. Er ist nur aktiv, wenn die Analyse gelungen ist, Abschnitte vorhanden sind und eine Song Datei geladen ist.
+
+Ablauf (`applySongAndAutoCut` in `src/app/autoCutSong.ts`), alles in **einem** Rueckgaengig Schritt:
+
+1. Song Datei lesen. Es gilt immer der fertige Song (Rolle Song/Mix). Ist nur ein Drums Stem geladen, wird dieser genommen und das Ergebnis warnt.
+2. Der Song kommt als Audio Medium ins Projekt (vorhandener Import und Blob Speicher) und liegt auf **A1 bei 0**. Doppelte Importe werden erkannt (Name, Groesse, Dauer): derselbe Song wird nur einmal importiert.
+3. Ist A1 im Songbereich belegt, bricht der Auto-Cut mit einer deutschen Fehlermeldung ab. Mit **Vorhandenes ersetzen** werden fremde A1 Clips entfernt (gesperrte oder verknuepfte Clips bleiben ein Fehler).
+4. Plan mit den Standardwerten (Quelle auto, Rundung nearest, Drop Schwelle 0,75) aus dem Medienpool des Projekts, danach `applyAutoCut`. Fehler werden vor dem Import geprueft: bei einem Fehler wird nichts importiert und nichts veraendert.
+5. Die Laenge der Song Datei muss zur Analyse passen (Toleranz 1 s), sonst Fehler.
+
+Optionen: **Rundung** (Naechster Frame oder Aufrunden) und **Vorhandenes ersetzen**. Ein zweiter Klick ohne Haken scheitert geschlossen, weil der Schnittbereich nicht mehr leer ist.
+
+Warum der Song auf A1 liegen muss: Vorschau und Export bilden das VIS Signal aus dem gemischten Audio der Projektspuren. Ohne Audio Clip laeuft der synthetische 120 BPM Fallback. Mit dem Song auf A1 liest VIS den echten Analyser Vektor (Test `auto-cut-vis-analyser.test.ts`).
+
+Die Planung dauert beim echten Song etwa 1 ms und laeuft deshalb im Hauptthread (kein Worker noetig).

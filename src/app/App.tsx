@@ -125,6 +125,8 @@ import {
 } from "./screens";
 import { relinkSelectionForAsset, relinkSelectionOf } from "../core/relink";
 import { Cutter } from "../ui/cutter/Cutter";
+import type { AutoCutRequest } from "./autoCutSong";
+import type { AutoCutHostOutcome } from "../ui/beat-slicer-lab/labAutoCut";
 import { LabErrorBoundary } from "../ui/beat-slicer-lab/LabErrorBoundary";
 import {
   ARRANGE_MIN_PX,
@@ -329,6 +331,25 @@ export function App() {
   );
 
   const relinkClipIdsRef = useRef<string[] | null>(null);
+
+  // Lab Auto-Cut: song to A1 + cut as one undo step. The module (planner included) loads on demand.
+  // The project is read once; if it changed while the song was read, the result is discarded.
+  const runLabAutoCut = useCallback(async (request: AutoCutRequest): Promise<AutoCutHostOutcome> => {
+    const before = sessionRef.current;
+    const { applySongAndAutoCut } = await import("./autoCutSong");
+    const out = await applySongAndAutoCut(before, request);
+    if (!out.ok) {
+      setSession((s) => ({ ...s, status: "Auto-Cut nicht angewendet", error: out.message }));
+      return { ok: false, message: out.message };
+    }
+    if (sessionRef.current.project !== before.project) {
+      const message = "Das Projekt wurde waehrend des Auto-Cut geaendert. Nichts wurde angewendet, bitte noch einmal starten.";
+      setSession((s) => ({ ...s, status: "Auto-Cut nicht angewendet", error: message }));
+      return { ok: false, message };
+    }
+    setSession(out.session);
+    return { ok: true, message: out.message };
+  }, []);
 
   const finishRelink = useCallback(async (file: File) => {
     const s = sessionRef.current;
@@ -1888,7 +1909,7 @@ export function App() {
           onRetry={resetBeatSlicerLab}
         >
           <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
-            <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} />
+            <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} onAutoCut={runLabAutoCut} />
           </Suspense>
         </LabErrorBoundary>
       ) : null}
