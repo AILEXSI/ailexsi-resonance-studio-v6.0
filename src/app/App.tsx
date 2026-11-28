@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { assetById, clipById, type TrackId } from "../core/models";
 import { canAddAudioTrack, canRemoveAudioTrack } from "../core/audio-tracks";
 import { MEDIA_FILE_ACCEPT, preferredTrackForAsset } from "../core/media";
@@ -70,7 +70,6 @@ import { Mixer, type MixPeaks } from "../ui/mixer/Mixer";
 import { ProjectFilePanel } from "../ui/project-file/ProjectFilePanel";
 import { Toolbar } from "../ui/toolbar/Toolbar";
 import { ShortcutsOverlay } from "../ui/shortcuts/ShortcutsOverlay";
-import { BeatSlicerLab } from "../ui/beat-slicer-lab/BeatSlicerLab";
 import { ExportDialog } from "../ui/export/ExportDialog";
 import {
   applyFit,
@@ -126,6 +125,7 @@ import {
 } from "./screens";
 import { relinkSelectionForAsset, relinkSelectionOf } from "../core/relink";
 import { Cutter } from "../ui/cutter/Cutter";
+import { LabErrorBoundary } from "../ui/beat-slicer-lab/LabErrorBoundary";
 import {
   ARRANGE_MIN_PX,
   H_SPLITTER_PX,
@@ -169,6 +169,9 @@ import {
   type LaneHeights,
 } from "../core/layout-prefs";
 
+const loadBeatSlicerLab = () => import("../ui/beat-slicer-lab/BeatSlicerLab");
+const makeBeatSlicerLab = () => lazy(loadBeatSlicerLab);
+
 export function App() {
   const [session, setSession] = useState<Session>(() => createSession());
   const sessionRef = useRef(session);
@@ -192,6 +195,8 @@ export function App() {
   const shortcutsOpenRef = useRef(false);
   shortcutsOpenRef.current = shortcutsOpen;
   const [beatLabOpen, setBeatLabOpen] = useState(false);
+  // React.lazy merkt sich einen fehlgeschlagenen Import dauerhaft; nach einem Ladefehler wird neu erzeugt.
+  const [BeatSlicerLab, setBeatSlicerLab] = useState(makeBeatSlicerLab);
   const beatLabOpenRef = useRef(false);
   beatLabOpenRef.current = beatLabOpen;
   const layoutStore = browserLayoutStorage();
@@ -436,6 +441,9 @@ export function App() {
       if (beatLabOpenRef.current) {
         if (e.key === "Escape") {
           e.preventDefault();
+          // Capture on window runs before bubble listeners (Timeline overflow / VIS).
+          // Only Escape is stopped, so Lab inputs still receive other keys.
+          e.stopPropagation();
           setBeatLabOpen(false);
         }
         return;
@@ -1865,7 +1873,18 @@ export function App() {
       />
 
       <ShortcutsOverlay open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      <BeatSlicerLab open={beatLabOpen} onClose={() => setBeatLabOpen(false)} />
+      {beatLabOpen ? (
+        <LabErrorBoundary
+          onClose={() => {
+            setBeatLabOpen(false);
+            setBeatSlicerLab(makeBeatSlicerLab);
+          }}
+        >
+          <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
+            <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} />
+          </Suspense>
+        </LabErrorBoundary>
+      ) : null}
 
       <footer className="status" data-testid="status">
         <span>{session.status}</span>

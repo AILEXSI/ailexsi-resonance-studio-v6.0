@@ -13,12 +13,21 @@ import {
   computeWaveformPeaks,
   createAnalysisCache,
   formatTime,
+  MAX_DURATION_SEC,
+  MAX_STEM_FILE_BYTES,
+  MAX_STEMS,
+  STEM_FILE_TOO_LARGE_MESSAGE,
+  STEM_TOO_LONG_MESSAGE,
+  STEM_TOO_MANY_MESSAGE,
+  assertStemDuration,
+  assertStemFileSize,
+  durationOfBuffer,
   guessStemRole,
   isLabProfile,
   markerShiftSec,
+  planStemImport,
   rangeInView,
   runLabPipeline,
-  runLabPipelineAsync,
   scheduleClicks,
   shiftTime,
   synthClick,
@@ -91,14 +100,6 @@ describe("labModel: profiles", () => {
 
   it("pipeline equals the unchanged slicer API", () => {
     expect(JSON.stringify(runLabPipeline(kick, "ltx-video"))).toBe(JSON.stringify(analyzeStemBuffer(kick, { modelProfile: "ltx-video" })));
-  });
-
-  it("async pipeline yields once and resolves to the same result", async () => {
-    const queued: (() => void)[] = [];
-    const p = runLabPipelineAsync(kick, "wan-2.1", (fn) => queued.push(fn));
-    expect(queued.length).toBe(1);
-    queued[0]();
-    expect(JSON.stringify(await p)).toBe(JSON.stringify(wan));
   });
 
   it("analysis cache is keyed by stem and profile", () => {
@@ -278,3 +279,33 @@ describe("labModel: waveform and view", () => {
   });
 });
 
+describe("labModel: import limits", () => {
+  it("rejects files larger than 256 MB", () => {
+    expect(MAX_STEM_FILE_BYTES).toBe(256 * 1024 * 1024);
+    expect(() => assertStemFileSize(MAX_STEM_FILE_BYTES)).not.toThrow();
+    expect(() => assertStemFileSize(MAX_STEM_FILE_BYTES + 1)).toThrow(STEM_FILE_TOO_LARGE_MESSAGE);
+  });
+
+  it("rejects buffers longer than the slicer duration cap and drops them", () => {
+    expect(MAX_DURATION_SEC).toBe(1200);
+    const ok = { sampleRate: 1000, length: 1000 * MAX_DURATION_SEC, duration: MAX_DURATION_SEC };
+    expect(() => assertStemDuration(ok)).not.toThrow();
+    const long = { sampleRate: 1000, length: 1000 * (MAX_DURATION_SEC + 1), duration: MAX_DURATION_SEC + 1 };
+    expect(() => assertStemDuration(long)).toThrow(STEM_TOO_LONG_MESSAGE);
+    expect(durationOfBuffer({ sampleRate: 48000, length: 96000 })).toBeCloseTo(2, 10);
+  });
+
+  it("plans at most 8 stems and marks the overflow", () => {
+    expect(MAX_STEMS).toBe(8);
+    const files = Array.from({ length: 10 }, (_, i) => new File([new Uint8Array(1)], `s${i}.wav`));
+    const first = planStemImport(0, files);
+    expect(first.accepted.map((f) => f.name)).toEqual(files.slice(0, 8).map((f) => f.name));
+    expect(first.overflow.map((f) => f.name)).toEqual(["s8.wav", "s9.wav"]);
+    expect(first.appendOverflowRows).toBe(true);
+    const alreadyFull = planStemImport(8, [files[0]]);
+    expect(alreadyFull.accepted).toEqual([]);
+    expect(alreadyFull.overflow).toHaveLength(1);
+    expect(alreadyFull.appendOverflowRows).toBe(false);
+    expect(STEM_TOO_MANY_MESSAGE).toContain("Maximal 8");
+  });
+});

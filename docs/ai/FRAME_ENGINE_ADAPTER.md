@@ -86,5 +86,5 @@ der Regel "letztes Frame mit pts <= t"; es wird nicht interpoliert.
 ## Tests: echter Drum Stem
 
 Der Realtest in `tests/ai-video/frame-engine-adapter.test.ts` liest die WAV aus der Umgebungsvariable
-`SBS_DRUMS_WAV`, sonst `/tmp/sbs/martin-drums.wav`. Fehlt die Datei, wird die Suite sauber
+`SBS_DRUMS_WAV`, sonst `/tmp/sbs/drums-stem.wav`. Fehlt die Datei, wird die Suite sauber
 uebersprungen (nicht rot, kein stilles Gruen). Die Audiodatei wird nicht committet.

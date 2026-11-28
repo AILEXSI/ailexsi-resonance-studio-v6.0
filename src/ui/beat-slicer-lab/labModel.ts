@@ -9,6 +9,8 @@
 import {
   analyzeStemBuffer,
   mixToMono,
+  MAX_DURATION_SEC,
+  readWavHeader,
   type AudioBufferLike,
   type StemBeatSlicerResult,
 } from "../../ai-video/stemBeatSlicer.ts";
@@ -29,6 +31,112 @@ export const STEM_ROLE_LABELS: Readonly<Record<StemRole, string>> = Object.freez
 });
 
 export const STEM_ROLES: readonly StemRole[] = ["drums", "bass", "vocals", "music", "other"];
+
+/** Compressed file size cap (checked before arrayBuffer / decode). 256 MB. */
+export const MAX_STEM_FILE_BYTES = 256 * 1024 * 1024;
+/** Maximum stems held in the lab at once. */
+export const MAX_STEMS = 8;
+/** Re-export of the slicer duration cap (20 min), applied to every decoded stem. */
+export { MAX_DURATION_SEC };
+
+export const STEM_FILE_TOO_LARGE_MESSAGE = "Datei ist zu gross (maximal 256 MB).";
+export const STEM_TOO_LONG_MESSAGE = `Audio ist zu lang (maximal ${MAX_DURATION_SEC} s).`;
+export const STEM_TOO_MANY_MESSAGE = "Maximal 8 Stems. Diese Datei wurde nicht geladen.";
+
+export function assertStemFileSize(size: number): void {
+  if (size > MAX_STEM_FILE_BYTES) throw new Error(STEM_FILE_TOO_LARGE_MESSAGE);
+}
+
+export function durationOfBuffer(buffer: { duration?: number; length: number; sampleRate: number }): number {
+  if (typeof buffer.duration === "number" && Number.isFinite(buffer.duration)) return buffer.duration;
+  return buffer.sampleRate > 0 ? buffer.length / buffer.sampleRate : 0;
+}
+
+export function assertStemDuration(buffer: { duration?: number; length: number; sampleRate: number }): void {
+  if (durationOfBuffer(buffer) > MAX_DURATION_SEC) throw new Error(STEM_TOO_LONG_MESSAGE);
+}
+
+/** Compressed formats (mp3, ogg, m4a, flac, other): file size is no duration proxy, so a tighter cap. 48 MB. */
+export const MAX_COMPRESSED_FILE_BYTES = 48 * 1024 * 1024;
+/** Budget for all decoded stems together: sum(length * channels * 4 bytes) <= 1.5 GiB. */
+export const MAX_DECODED_BYTES_TOTAL = Math.round(1.5 * 1024 * 1024 * 1024);
+/** Leading bytes read from a file to sniff the container and read a WAV header. */
+export const HEADER_PROBE_BYTES = 1024 * 1024;
+/** Sample rate every stem is decoded at (see labAudio.LAB_DECODE_SAMPLE_RATE). */
+export const DECODE_RATE_FOR_ESTIMATE = 48000;
+
+export const COMPRESSED_TOO_LARGE_MESSAGE = "Komprimierte Datei ist zu gross (maximal 48 MB). WAV ist bis 256 MB erlaubt.";
+export const DECODED_BUDGET_MESSAGE = "Speicherbudget fuer dekodierte Stems (1,5 GB) waere ueberschritten. Dieser Stem wurde nicht geladen.";
+
+export type StemPreflight =
+  | { kind: "wav"; durationSec: number; decodedBytes: number }
+  | { kind: "compressed" };
+
+export function isWavHead(head: Uint8Array): boolean {
+  return (
+    head.length >= 12 &&
+    head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46 &&
+    head[8] === 0x57 && head[9] === 0x41 && head[10] === 0x56 && head[11] === 0x45
+  );
+}
+
+/**
+ * Check a file from its first bytes BEFORE any decode. WAV: header duration against
+ * MAX_DURATION_SEC (slicer constant) and estimated decoded size. Everything else is
+ * treated as compressed and capped by file size. Throws a German Error.
+ */
+export function preflightStemHead(head: Uint8Array, fileSize: number): StemPreflight {
+  if (isWavHead(head)) {
+    let info;
+    try {
+      info = readWavHeader(head, fileSize);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/duration exceeds/.test(msg)) throw new Error(STEM_TOO_LONG_MESSAGE);
+      throw new Error(`WAV Header ungueltig: ${msg}`);
+    }
+    const outFrames = Math.ceil(info.durationSec * DECODE_RATE_FOR_ESTIMATE);
+    return { kind: "wav", durationSec: info.durationSec, decodedBytes: outFrames * info.channels * 4 };
+  }
+  if (fileSize > MAX_COMPRESSED_FILE_BYTES) throw new Error(COMPRESSED_TOO_LARGE_MESSAGE);
+  return { kind: "compressed" };
+}
+
+export function decodedBytesOf(buffer: { length: number; numberOfChannels: number }): number {
+  return Math.max(0, buffer.length) * Math.max(1, buffer.numberOfChannels) * 4;
+}
+
+export function decodedBytesOfStems(stems: readonly LabStem[]): number {
+  let sum = 0;
+  for (const s of stems) if (s.status === "ready" && s.buffer) sum += decodedBytesOf(s.buffer);
+  return sum;
+}
+
+export function assertDecodedBudget(usedBytes: number, addBytes: number): void {
+  if (usedBytes + addBytes > MAX_DECODED_BYTES_TOTAL) throw new Error(DECODED_BUDGET_MESSAGE);
+}
+
+/** Same check from the caller's side: `addBytes` must fit into what is still left. */
+export function assertFitsRemaining(remainingBytes: number, addBytes: number): void {
+  if (addBytes > remainingBytes) throw new Error(DECODED_BUDGET_MESSAGE);
+}
+
+export interface StemImportPlan {
+  accepted: File[];
+  overflow: File[];
+  /** Overflow rows (error, not decoded) are appended only when the list was still under the cap. */
+  appendOverflowRows: boolean;
+}
+
+/** Splits a file batch into slots that may be loaded and files that exceed MAX_STEMS. */
+export function planStemImport(currentCount: number, files: readonly File[]): StemImportPlan {
+  const room = Math.max(0, MAX_STEMS - currentCount);
+  return {
+    accepted: files.slice(0, room) as File[],
+    overflow: files.slice(room) as File[],
+    appendOverflowRows: currentCount < MAX_STEMS && files.length > room,
+  };
+}
 
 export type StemStatus = "decoding" | "ready" | "error";
 
@@ -123,7 +231,11 @@ export function isLabProfile(id: string): boolean {
 // Analysis pipeline (pure) and cache per drums stem + profile
 // ---------------------------------------------------------------------------
 
-/** The lab's analysis pipeline: the drums stem through the unchanged StemBeatSlicer API. */
+/**
+ * The lab's analysis pipeline: the drums stem through the unchanged StemBeatSlicer API.
+ * The app runs it only inside the analysis Web Worker (analysisProtocol.ts);
+ * tests and the CLI style real data check call it directly.
+ */
 export function runLabPipeline(drums: AudioBufferLike, profileId: string): StemBeatSlicerResult {
   return analyzeStemBuffer(drums, { modelProfile: profileId });
 }
@@ -146,27 +258,6 @@ export function createAnalysisCache(): AnalysisCache {
     clear: () => map.clear(),
     size: () => map.size,
   };
-}
-
-/**
- * Runs the pipeline after yielding once to the event loop so the UI can paint
- * its "Analyse laeuft" state first. The analysis itself is synchronous (no
- * worker pattern exists in this repo); see docs/ai/BEAT_SLICER_LAB.md.
- */
-export function runLabPipelineAsync(
-  drums: AudioBufferLike,
-  profileId: string,
-  schedule: (fn: () => void) => void = (fn) => setTimeout(fn, 0),
-): Promise<StemBeatSlicerResult> {
-  return new Promise((resolve, reject) => {
-    schedule(() => {
-      try {
-        resolve(runLabPipeline(drums, profileId));
-      } catch (e) {
-        reject(e);
-      }
-    });
-  });
 }
 
 // ---------------------------------------------------------------------------

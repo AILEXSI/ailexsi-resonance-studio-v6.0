@@ -4,6 +4,9 @@ import {
   barNovelty,
   chooseBoundaries,
   detectSections,
+  labelSection,
+  MAX_SECTION_BARS,
+  UNKNOWN_BELOW,
   type SectionLabel,
   type StemAudio,
   type StemSectionsResult,
@@ -143,6 +146,17 @@ function makeSong(bpm: number, arrangement: [Part, number][] = ARRANGEMENT, tail
 const labels = (r: StemSectionsResult) => r.sections.map((s) => s.label);
 const startBars = (r: StemSectionsResult) => r.sections.map((s) => s.startBar);
 
+/** Without contrast, intro/outro must not be assigned unless confidence stays below the gate. */
+function expectNoEvidenceFreeIntroOutro(r: StemSectionsResult, name: string) {
+  expect(r.sections, name).toHaveLength(1);
+  expect(r.warnings, name).toContain("SINGLE_SECTION");
+  const s = r.sections[0]!;
+  const allowed = s.label === "unknown" || s.confidence < UNKNOWN_BELOW;
+  expect(allowed, `${name}: ${s.label} @ ${s.confidence}`).toBe(true);
+  // intro 1.0 on a flat input is the regression this guards against.
+  expect(s.label === "intro" && s.confidence === 1, name).toBe(false);
+}
+
 function checkCoverage(r: StemSectionsResult) {
   expect(r.status).toBe("OK");
   expect(r.sections[0]!.startTime).toBe(0);
@@ -220,8 +234,28 @@ describe("stemSections: synthetic arrangements", () => {
     const song = makeSong(128, [["drop", 32]]);
     const r = detectSections(song.result, { drums: song.drums, bass: song.bass, other: song.other });
     checkCoverage(r);
-    expect(r.sections).toHaveLength(1);
-    expect(r.warnings).toContain("SINGLE_SECTION");
+    expectNoEvidenceFreeIntroOutro(r, "drop-loop with 1 s tail");
+  });
+
+  it("silence, constant noise and a steady tone are not intro 1.0 (no contrast, no evidence)", () => {
+    const song = makeSong(128, [["drop", 32]]);
+    const n = song.drums.samples.length;
+    const silent = new Float32Array(n);
+    const tone = new Float32Array(n);
+    for (let i = 0; i < n; i++) tone[i] = 0.2 * Math.sin((2 * Math.PI * 220 * i) / SR);
+    const noise = new Float32Array(n);
+    const rnd = lcg(7);
+    for (let i = 0; i < n; i++) noise[i] = 0.2 * (rnd() * 2 - 1);
+    const grid = { ...song.result, onsets: [] };
+    for (const [name, samples] of [
+      ["silence", silent],
+      ["constant noise", noise],
+      ["steady tone", tone],
+    ] as const) {
+      const r = detectSections(grid, { drums: { samples, sampleRate: SR } });
+      checkCoverage(r);
+      expectNoEvidenceFreeIntroOutro(r, name);
+    }
   });
 
   it("min section length is respected for every option value", { timeout: 60_000 }, () => {
@@ -241,12 +275,23 @@ describe("stemSections: synthetic arrangements", () => {
     const song = makeSong(144);
     const before = JSON.stringify(song.result);
     const d0 = song.drums.samples.slice();
-    const a = detectSections(song.result, { drums: song.drums, bass: song.bass, other: song.other });
-    const b = detectSections(structuredClone(song.result), { drums: { ...song.drums, samples: song.drums.samples.slice() }, bass: song.bass, other: song.other });
+    const b0 = song.bass.samples.slice();
+    const o0 = song.other.samples.slice();
+    const m0 = song.mix.samples.slice();
+    const a = detectSections(song.result, { drums: song.drums, bass: song.bass, other: song.other, mix: song.mix });
+    const b = detectSections(structuredClone(song.result), {
+      drums: { ...song.drums, samples: song.drums.samples.slice() },
+      bass: { ...song.bass, samples: song.bass.samples.slice() },
+      other: { ...song.other, samples: song.other.samples.slice() },
+      mix: { ...song.mix, samples: song.mix.samples.slice() },
+    });
     expect(a).toEqual(b);
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
     expect(JSON.stringify(song.result)).toBe(before);
     expect(song.drums.samples).toEqual(d0);
+    expect(song.bass.samples).toEqual(b0);
+    expect(song.other.samples).toEqual(o0);
+    expect(song.mix.samples).toEqual(m0);
   });
 });
 
@@ -330,6 +375,92 @@ describe("stemSections: invalid and edge input", () => {
     const r = detectSections({ ...song.result, onsets: [] }, { drums: silent });
     checkCoverage(r);
     for (const s of r.sections) expect(s.evidence.drumsActiveShare).toBe(0);
+    expectNoEvidenceFreeIntroOutro(r, "silent drums on the song grid");
+  });
+});
+
+describe("stemSections: hardening", () => {
+  const gridResult = (duration: number, downbeats: number[]) => {
+    const song = makeSong(128);
+    return {
+      ...song.result,
+      duration,
+      beats: [],
+      downbeats,
+      onsets: [],
+      scenes: [],
+    };
+  };
+
+  it("more than MAX_SECTION_BARS is INVALID_INPUT, exactly that many is accepted", { timeout: 60_000 }, () => {
+    expect(MAX_SECTION_BARS).toBe(4096);
+    const sr = 8000;
+    const space = 0.001;
+    const downOver = Array.from({ length: MAX_SECTION_BARS + 2 }, (_, i) => i * space);
+    const durOver = downOver[downOver.length - 1]! + 0.0001;
+    const drumsOver = { samples: new Float32Array(Math.round(durOver * sr)), sampleRate: sr };
+    const over = detectSections(gridResult(durOver, downOver), { drums: drumsOver });
+    expect(over.status).toBe("INVALID_INPUT");
+    expect(over.error).toMatch(/MAX_SECTION_BARS/);
+    expect(over.barCount).toBeGreaterThan(MAX_SECTION_BARS);
+    expect(over.sections).toEqual([]);
+
+    const downOk = Array.from({ length: MAX_SECTION_BARS + 1 }, (_, i) => i * space);
+    const durOk = downOk[downOk.length - 1]! + 0.0001; // leftover 0.0001 < 0.5 * 0.001, no extra bar
+    const drumsOk = { samples: new Float32Array(Math.round(durOk * sr)), sampleRate: sr };
+    const ok = detectSections(gridResult(durOk, downOk), { drums: drumsOk }, { minSectionBars: 2 });
+    expect(ok.status).toBe("OK");
+    expect(ok.barCount).toBe(MAX_SECTION_BARS);
+  });
+
+  it("filters non finite beat times and sorts before counting", () => {
+    const song = makeSong(128);
+    // Fallback 99 would change onset density if non finite or unsorted times were counted as 0.
+    const base = { ...song.result, beatsPerBar: 99 };
+    const stems = { drums: song.drums, bass: song.bass, other: song.other };
+    const clean = detectSections(base, stems);
+    const ghost = { index: -1, time: 0, beatPosition: 1, barIndex: 0, accent: 1 };
+    const dirtyBeats = [
+      { ...ghost, time: Number.NaN },
+      { ...ghost, time: Number.POSITIVE_INFINITY },
+      { ...ghost, time: Number.NEGATIVE_INFINITY },
+      ...song.result.beats.slice().reverse(),
+    ];
+    const dirty = detectSections({ ...base, beats: dirtyBeats }, stems);
+    expect(dirty.status).toBe("OK");
+    expect(labels(dirty)).toEqual(labels(clean));
+    expect(startBars(dirty)).toEqual(startBars(clean));
+    expect(dirty.bars.map((b) => b.stems.drums!.density)).toEqual(clean.bars.map((b) => b.stems.drums!.density));
+    expect(JSON.stringify(dirty.sections.map((s) => [s.label, s.startBar, s.endBar, s.confidence]))).toBe(
+      JSON.stringify(clean.sections.map((s) => [s.label, s.startBar, s.endBar, s.confidence])),
+    );
+  });
+
+  it("exactly at the 0.35 threshold keeps the label, just below becomes unknown", () => {
+    const base = {
+      first: false,
+      last: true,
+      isLoudest: true,
+      prev: 1 as number | null,
+      next: null as number | null,
+      eSlope: 0,
+      dSlope: 0,
+      drumsLevel: 1,
+      drumsDensity: 1,
+      drumsActive: 0,
+      bassActive: null as number | null,
+      othersActive: null as number | null,
+      mixActive: null as number | null,
+      erel: 1,
+    };
+    // The energy term (0.8 - erel) / 0.4 is not bit exact at 0.35. The slope
+    // term -slope / 0.3 with slope = -UNKNOWN_BELOW * 0.3 is exactly 0.35.
+    const at = labelSection({ ...base, outroSlope: -UNKNOWN_BELOW * 0.3 });
+    expect(at.confidence).toBe(UNKNOWN_BELOW);
+    expect(at.label).toBe("outro");
+    const below = labelSection({ ...base, outroSlope: -(UNKNOWN_BELOW - 1e-12) * 0.3 });
+    expect(below.confidence).toBeLessThan(UNKNOWN_BELOW);
+    expect(below.label).toBe("unknown");
   });
 });
 
