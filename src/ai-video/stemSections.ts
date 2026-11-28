@@ -74,6 +74,7 @@ export interface StemSectionsOptions {
 export const ACTIVE_ABS_FLOOR = 0.001;
 export const ACTIVE_REL = 0.1;
 export const UNKNOWN_BELOW = 0.35;
+export const MAX_SECTION_BARS = 4096;
 const LOW_HZ = 200;
 const HIGH_HZ = 3000;
 const PHRASE_WEIGHT_8 = 1;
@@ -340,7 +341,7 @@ export function chooseBoundaries(novelty: number[], minBars: number, minNovelty:
  *              (if a bass stem exists) * (0.5 + 0.5 * rise over the previous section clamp((erel - prev) / 0.25)).
  *   buildup:   not last. rising clamp(max(energySlope, densitySlope) / 0.3) * (0.5 + 0.5 * next louder clamp((next - erel) / 0.2)).
  */
-function labelSection(ctx: {
+export function labelSection(ctx: {
   first: boolean;
   last: boolean;
   erel: number;
@@ -348,6 +349,8 @@ function labelSection(ctx: {
   prev: number | null;
   next: number | null;
   eSlope: number;
+  /** Optional slope used only by the outro rule (short trailing tail bars may be ignored). */
+  outroSlope?: number;
   dSlope: number;
   drumsLevel: number;
   drumsDensity: number;
@@ -367,8 +370,9 @@ function labelSection(ctx: {
   }
   let outro = 0;
   if (ctx.last) {
-    outro = Math.max(clamp01((0.8 - ctx.erel) / 0.4), clamp01(-ctx.eSlope / 0.3));
-    rules.push(`outro: last section, erel ${f2(ctx.erel)}, energy slope ${f2(ctx.eSlope)}`);
+    const slope = ctx.outroSlope ?? ctx.eSlope;
+    outro = Math.max(clamp01((0.8 - ctx.erel) / 0.4), clamp01(-slope / 0.3));
+    rules.push(`outro: last section, erel ${f2(ctx.erel)}, energy slope ${f2(slope)}`);
   }
   let breakdown = 0;
   if (!ctx.first && !ctx.last) {
@@ -471,6 +475,13 @@ export function detectSections(
   if (lastEnd - downbeats[downbeats.length - 1]! > 0.5 * barPeriod) barTimes.push(lastEnd);
   const nb = barTimes.length - 1;
   const warnings: string[] = [];
+  if (nb > MAX_SECTION_BARS) {
+    return {
+      ...emptyResult("INVALID_INPUT", `${nb} bars exceeds MAX_SECTION_BARS (${MAX_SECTION_BARS})`, params, duration),
+      stemsUsed: used,
+      barCount: nb,
+    };
+  }
   if (nb < 2 * minSectionBars) {
     return {
       ...emptyResult("TOO_SHORT", `${nb} bars < 2 * minSectionBars (${minSectionBars})`, params, duration),
@@ -479,7 +490,7 @@ export function detectSections(
     };
   }
   // Beats per bar from the beat grid (sorted once, binary search).
-  const beatTimes = (result.beats ?? []).map((b) => b.time);
+  const beatTimes = (result.beats ?? []).map((b) => b.time).filter(Number.isFinite).sort((a, b) => a - b);
   const bpbArr: number[] = [];
   for (let k = 0; k < nb; k++) {
     const c = lowerBound(beatTimes, barTimes[k + 1]! - 1e-6) - lowerBound(beatTimes, barTimes[k]! - 1e-6);
@@ -524,21 +535,37 @@ export function detectSections(
   const stemMean = (role: StemRole, key: "level" | "density", a: number, b: number) =>
     perStem[role] ? mean(perStem[role]!.map((f) => f[key]), a, b) : null;
   const secE = ranges.map(([a, b]) => mean(energyArr, a, b));
-  const maxE = Math.max(...secE, 1e-12);
+  let rawMax = -Infinity;
+  for (let i = 0; i < secE.length; i++) if (secE[i]! > rawMax) rawMax = secE[i]!;
   const drumDensity = perStem.drums!.map((f) => f.density);
   const sections: Section[] = ranges.map(([a, b], i) => {
-    const erel = secE[i]! / maxE;
+    // When every section is silent, rawMax is 0; treat relative energy as 1
+    // (no quieter/louder contrast), otherwise the 1e-12 floor would make erel 0
+    // and invent intro/outro from "low energy".
+    const erel = rawMax > 1e-12 ? secE[i]! / rawMax : 1;
     const othersRoles = (["other", "vocals"] as StemRole[]).filter((r) => perStem[r]);
     let othersActive: number | null = null;
-    if (othersRoles.length > 0) othersActive = Math.max(...othersRoles.map((r) => share(r, a, b)!));
+    for (const r of othersRoles) {
+      const s = share(r, a, b)!;
+      if (othersActive === null || s > othersActive) othersActive = s;
+    }
+    const eSlope = totalSlope(energyArr, a, b);
+    let outroSlope = eSlope;
+    // A short trailing bar (audio after the last downbeat, shorter than 0.75 of the
+    // median bar) is not evidence of an outro. Ignore it for the outro slope only.
+    if (i === ranges.length - 1 && b - a >= 2) {
+      const lastBarDur = barTimes[b]! - barTimes[b - 1]!;
+      if (lastBarDur < 0.75 * barPeriod) outroSlope = totalSlope(energyArr, a, b - 1);
+    }
     const ctx = {
       first: i === 0,
       last: i === ranges.length - 1,
       erel,
-      isLoudest: secE[i] === maxE && ranges.length > 1,
-      prev: i > 0 ? secE[i - 1]! / maxE : null,
-      next: i + 1 < ranges.length ? secE[i + 1]! / maxE : null,
-      eSlope: totalSlope(energyArr, a, b),
+      isLoudest: ranges.length === 1 || secE[i] === rawMax,
+      prev: i > 0 ? (rawMax > 1e-12 ? secE[i - 1]! / rawMax : 1) : null,
+      next: i + 1 < ranges.length ? (rawMax > 1e-12 ? secE[i + 1]! / rawMax : 1) : null,
+      eSlope,
+      outroSlope,
       dSlope: totalSlope(drumDensity, a, b),
       drumsLevel: stemMean("drums", "level", a, b)!,
       drumsDensity: stemMean("drums", "density", a, b)!,
