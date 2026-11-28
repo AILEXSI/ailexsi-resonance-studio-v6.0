@@ -8,11 +8,13 @@
  *
  * Hard rules:
  *   - Feature flag, default OFF. Flag off = status DISABLED and the transport is never called.
- *   - Loopback only (127.0.0.0/8, localhost, ::1). Non-loopback base URLs are rejected before any request.
+ *   - Loopback only, port 11434, host canonical 127.0.0.1 (localhost and ::1 are rewritten).
+ *     Non-loopback or other ports are rejected before any request.
  *   - No API key, no Authorization header, no secrets, no cloud adapter, no redirects.
  *   - temperature 0 and a fixed seed, stream false.
  *   - Strict JSON schema validation. Invalid or partial output gives a typed error and NO plan.
- *   - Provider unavailable gives PROVIDER_UNAVAILABLE. Nothing is invented as a fallback.
+ *   - Network / timeout: PROVIDER_UNAVAILABLE. HTTP non-200 / bad body / oversize: PROVIDER_ERROR.
+ *     Nothing is invented as a fallback.
  *   - Prompt building, validation and mapping to scenes are pure and deterministic.
  *   - No project schema change (schemaVersion stays 5). Proposals live in memory only.
  *
@@ -37,7 +39,10 @@ export const PLANNER_MIN_TIMEOUT_MS = 1_000;
 export const PLANNER_MAX_TIMEOUT_MS = 600_000;
 export const PLANNER_MAX_SECTIONS = 64;
 export const PLANNER_MAX_STYLE_HINT = 300;
-export const PLANNER_MAX_RESPONSE_CHARS = 200_000;
+export const PLANNER_MAX_RESPONSE_CHARS = 256 * 1024;
+/** Hard cap on the raw HTTP body. Read via getReader; never call text() on the response first. */
+export const PLANNER_MAX_RESPONSE_BYTES = 256 * 1024;
+export const OLLAMA_ALLOWED_PORT = 11434;
 /** Allowed distance between the model's motion intensity and the deterministic expectation. */
 export const INTENSITY_TOLERANCE = 0.4;
 export const MAX_PROMPT_CHARS = 600;
@@ -75,25 +80,34 @@ export type CameraMove = (typeof CAMERA_MOVES)[number];
 // Loopback guard
 // ---------------------------------------------------------------------------
 
-/** True only for http(s) URLs on a loopback host with path /v1, no credentials, no query or hash. */
-export function isLoopbackBaseUrl(raw: string): boolean {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > 200) return false;
+/**
+ * Canonical planner base URL, or null if rejected.
+ * Allowed: http(s), path exactly /v1, no credentials / query / hash, port 11434,
+ * host 127.0.0.1 after WHATWG normalization (localhost and ::1 become 127.0.0.1).
+ * The fetch URL is always this canonical string, never raw "localhost".
+ */
+export function normalizePlannerBaseUrl(raw: string): string | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 200) return null;
   let u: URL;
   try {
     u = new URL(raw);
   } catch {
-    return false;
+    return null;
   }
-  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-  if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") return false;
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") return null;
   const path = u.pathname.replace(/\/+$/, "");
-  if (path !== "/v1") return false;
-  const host = u.hostname.toLowerCase();
-  if (host === "localhost" || host === "[::1]") return true;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!m) return false;
-  const o = m.slice(1).map(Number);
-  return o.every((x) => x >= 0 && x <= 255) && o[0] === 127;
+  if (path !== "/v1") return null;
+  if (u.port !== String(OLLAMA_ALLOWED_PORT)) return null;
+  let host = u.hostname.toLowerCase();
+  if (host === "localhost" || host === "[::1]") host = "127.0.0.1";
+  if (host !== "127.0.0.1") return null;
+  return `${u.protocol}//127.0.0.1:${OLLAMA_ALLOWED_PORT}/v1`;
+}
+
+/** True only for a URL that normalizePlannerBaseUrl accepts. */
+export function isLoopbackBaseUrl(raw: string): boolean {
+  return normalizePlannerBaseUrl(raw) !== null;
 }
 
 // ---------------------------------------------------------------------------
@@ -139,11 +153,56 @@ export interface FetchTransportOptions {
   fetchImpl?: typeof fetch;
 }
 
+/**
+ * Reads the response body with a byte counter. Content-Length is checked first
+ * (when present). The body is never loaded via text() on the response before the size check.
+ * Over 256 KB: abort, typed bad_response, no partial content is returned.
+ */
+export async function readLimitedBody(res: Response, ctrl: AbortController): Promise<string> {
+  const cl = res.headers.get("content-length");
+  if (cl !== null && cl !== "") {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > PLANNER_MAX_RESPONSE_BYTES) {
+      try { await res.body?.cancel(); } catch { /* ignore */ }
+      ctrl.abort();
+      throw new PlannerTransportError("bad_response", "content-length exceeds 256 KB");
+    }
+  }
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > PLANNER_MAX_RESPONSE_BYTES) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        ctrl.abort();
+        throw new PlannerTransportError("bad_response", "response exceeds 256 KB");
+      }
+      chunks.push(value);
+    }
+  } catch (e) {
+    if (e instanceof PlannerTransportError) throw e;
+    throw e;
+  }
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(all);
+}
+
 /** Minimal OpenAI compatible chat transport for a loopback Ollama. Throws if the URL is not loopback. */
 export function createFetchTransport(options: FetchTransportOptions = {}): PlannerTransport {
-  const baseUrl = (options.baseUrl ?? OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, "");
-  if (!isLoopbackBaseUrl(baseUrl)) {
-    throw new PlannerTransportError("unavailable", `base URL is not loopback: ${baseUrl.slice(0, 80)}`);
+  const baseUrl = normalizePlannerBaseUrl(options.baseUrl ?? OLLAMA_DEFAULT_BASE_URL);
+  if (!baseUrl) {
+    throw new PlannerTransportError("unavailable", `base URL is not loopback: ${String(options.baseUrl ?? "").slice(0, 80)}`);
   }
   const timeoutMs = Math.min(PLANNER_MAX_TIMEOUT_MS, Math.max(PLANNER_MIN_TIMEOUT_MS, options.timeoutMs ?? PLANNER_DEFAULT_TIMEOUT_MS));
   return {
@@ -183,13 +242,13 @@ export function createFetchTransport(options: FetchTransportOptions = {}): Plann
         if (!res.ok) throw new PlannerTransportError("http", `HTTP ${res.status}`, res.status);
         let text: string;
         try {
-          text = await res.text();
+          text = await readLimitedBody(res, ctrl);
         } catch (e) {
+          if (e instanceof PlannerTransportError) throw e;
           if (timedOut) throw new PlannerTransportError("timeout", `no answer within ${timeoutMs} ms`);
           if (signal?.aborted) throw new PlannerTransportError("aborted", "aborted");
           throw new PlannerTransportError("unavailable", e instanceof Error ? e.message : "read failed");
         }
-        if (text.length > PLANNER_MAX_RESPONSE_CHARS) throw new PlannerTransportError("bad_response", "response too large");
         let body: unknown;
         try {
           body = JSON.parse(text);
@@ -231,9 +290,10 @@ function r3(x: number): number {
   return Math.round(x * 1000) / 1000;
 }
 
+const UNSAFE_CHARS = /[\u0000-\u001f\u007f\u0080-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
 function cleanText(s: string, max: number): string {
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  return s.replace(UNSAFE_CHARS, " ").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
 export interface PlannerSectionInput {
@@ -357,8 +417,8 @@ export interface ValidatedPlan {
 }
 
 function hasControl(s: string): boolean {
-  // eslint-disable-next-line no-control-regex
-  return /[\u0000-\u001f\u007f]/.test(s);
+  UNSAFE_CHARS.lastIndex = 0;
+  return UNSAFE_CHARS.test(s);
 }
 
 function onlyKeys(o: Record<string, unknown>, keys: readonly string[], where: string): PlannerValidationError | null {
@@ -589,9 +649,9 @@ export async function planScenesWithOllama(args: PlanScenesArgs): Promise<Planne
   if (sections.sections.length > PLANNER_MAX_SECTIONS) {
     return failed("INVALID_INPUT", "TOO_MANY_SECTIONS", `more than ${PLANNER_MAX_SECTIONS} sections`);
   }
-  const baseUrl = (options.baseUrl ?? OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, "");
-  if (!isLoopbackBaseUrl(baseUrl)) {
-    return failed("NON_LOOPBACK_URL", "NON_LOOPBACK", "only loopback base URLs are allowed (127.0.0.0/8, localhost, ::1)");
+  const baseUrl = normalizePlannerBaseUrl(options.baseUrl ?? OLLAMA_DEFAULT_BASE_URL);
+  if (!baseUrl) {
+    return failed("NON_LOOPBACK_URL", "NON_LOOPBACK", "only loopback base URLs are allowed (127.0.0.1:11434, path /v1)");
   }
   const model = options.model ?? OLLAMA_DEFAULT_MODEL;
   if (typeof model !== "string" || model.length === 0 || model.length > 100 || hasControl(model)) {
@@ -629,8 +689,10 @@ export async function planScenesWithOllama(args: PlanScenesArgs): Promise<Planne
     if (e instanceof PlannerTransportError) {
       if (e.kind === "aborted") return failed("ABORTED", "ABORTED", e.message);
       if (e.kind === "unavailable" || e.kind === "timeout") {
+        // Network failure or timeout: the provider was not reached.
         return failed("PROVIDER_UNAVAILABLE", e.kind === "timeout" ? "TIMEOUT" : "UNREACHABLE", e.message);
       }
+      // HTTP non-200, oversize, or a broken response body.
       return failed("PROVIDER_ERROR", e.kind === "http" ? `HTTP_${e.httpStatus ?? 0}` : "BAD_RESPONSE", e.message);
     }
     return failed("PROVIDER_ERROR", "TRANSPORT_FAILED", e instanceof Error ? e.message : "transport failed");

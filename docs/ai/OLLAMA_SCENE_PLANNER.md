@@ -1,14 +1,16 @@
 # Ollama Szenenplaner (nur Vorschlaege)
 
-Stand: gestapelt auf PR #29 (`feat/resonance-stem-beat-sections` @ `2ba2f93`).
+Stand: gestapelt auf PR #29 (`feat/resonance-stem-beat-sections` @ `a1cf22d`).
 Module: `src/ai-video/ollamaScenePlanner.ts` (Planer), `src/ai-video/scenePlannerApply.ts` (Anwenden).
 Tests: `tests/ai-video/ollama-scene-planner.test.ts` (nur Mock Transport, kein Netzwerk).
 
 ## Regeln
 
 1. **Nur lokal.** OpenAI kompatibel, Standard `http://127.0.0.1:11434/v1`, Modell `qwen2.5:7b`.
-   Nur Loopback Basis URLs (127.0.0.0/8, `localhost`, `[::1]`, Pfad genau `/v1`, ohne Zugangsdaten, Query oder Hash).
-   Alles andere gibt `NON_LOOPBACK_URL`, bevor eine Anfrage entsteht. Kein API Key, kein Authorization Header,
+   Nur Port 11434 und nach WHATWG Normalisierung Host `127.0.0.1` ( `localhost` und `::1` werden auf
+   `127.0.0.1` umgeschrieben, der Request geht nie ueber den Resolver). Pfad genau `/v1`, ohne
+   Zugangsdaten, Query oder Hash. Andere Loopback Ports (zum Beispiel 7777, 1421) und alles andere
+   geben `NON_LOOPBACK_URL`, bevor eine Anfrage entsteht. Kein API Key, kein Authorization Header,
    keine Secrets, keine Cloud Adapter, `redirect: "error"`, `credentials: "omit"`.
 2. **Kein bestehender Provider.** Im Code gibt es keinen lokalen OpenAI kompatiblen Provider (Suche nach 11434,
    openai, chat/completions, ollama). Deshalb ein minimaler `fetch` Transport mit Timeout (Standard 120 s,
@@ -20,8 +22,10 @@ Tests: `tests/ai-video/ollama-scene-planner.test.ts` (nur Mock Transport, kein N
 5. **Deterministisch** sind Prompt Aufbau, Validierung und Abbildung auf Szenen. Die Anfrage nutzt
    `temperature: 0`, `seed: 42`, `stream: false`, `response_format: json_object`.
 6. **Fail closed.** Ungueltige oder unvollstaendige Modellantwort ergibt einen typisierten Fehler und KEINEN Plan.
-   Ist der Provider nicht erreichbar, ergibt das `PROVIDER_UNAVAILABLE`. Es gibt keinen Ersatztext, der wie
-   Modellausgabe aussieht.
+   Netzwerkfehler und Timeout ergeben `PROVIDER_UNAVAILABLE`. HTTP Status ungleich 200, eine kaputte Antwort
+   und ein Body ueber 256 KB ergeben `PROVIDER_ERROR`. Es gibt keinen Ersatztext, der wie Modellausgabe aussieht.
+   Der Body wird nicht zuerst mit `text()` gelesen: vorhandene Content-Length wird geprueft, danach
+   `res.body.getReader()` mit Byte Zaehler; ueber 256 KB wird abgebrochen, kein Teilplan.
 
 ## Ablauf
 
@@ -35,7 +39,9 @@ Tests: `tests/ai-video/ollama-scene-planner.test.ts` (nur Mock Transport, kein N
    genau die Schluessel `anchors {style, subject, palette}` und `sections`, keine zusaetzlichen Schluessel,
    genau ein Eintrag pro Abschnitt in derselben Reihenfolge mit `sectionIndex`, `prompt` (hoechstens 600 Zeichen),
    `camera` aus der festen Liste, `motionIntensity` 0 bis 1 und hoechstens 0,4 von der Erwartung entfernt,
-   `motionText` (hoechstens 200 Zeichen), keine Steuerzeichen. Hoechstens ein umgebender ```json Zaun, sonst nur JSON.
+   `motionText` (hoechstens 200 Zeichen), keine Steuerzeichen, keine C1, Bidi oder Zero Width Zeichen
+   (`U+0080` bis `U+009F`, `U+200B` bis `U+200F`, `U+202A` bis `U+202E`, `U+2066` bis `U+2069`, `U+FEFF`).
+   Hoechstens ein umgebender ```json Zaun, sonst nur JSON.
 5. Konsistenz: Die drei Anker (Stil, Motiv, Palette) gelten fuer alle Abschnitte. Der `composedPrompt` jedes
    Abschnitts wird von uns zusammengesetzt (Motiv, Abschnittsprompt, Stil, Palette), also sind die Anker in jedem
    Prompt enthalten, ohne dass das Modell sie wiederholen muss.
@@ -44,15 +50,19 @@ Tests: `tests/ai-video/ollama-scene-planner.test.ts` (nur Mock Transport, kein N
 ## Status
 
 `DISABLED`, `INVALID_INPUT`, `NON_LOOPBACK_URL`, `PROVIDER_UNAVAILABLE` (nicht erreichbar oder Timeout),
-`PROVIDER_ERROR` (HTTP Fehler, kaputte Antwort), `INVALID_OUTPUT` (Schema verletzt), `ABORTED`.
+`PROVIDER_ERROR` (HTTP Status ungleich 200, kaputte oder zu grosse Antwort), `INVALID_OUTPUT` (Schema verletzt), `ABORTED`.
 
 ## Anwenden (nur ueber withHistory, rueckgaengig machbar)
 
-`applySceneProposal(session, proposal)` legt pro Abschnitt eine Markierung an (Zeit = Abschnittsstart,
+`applySceneProposal(session, proposal)` prueft den Vorschlag zuerst erneut mit demselben Validator
+(`validateProposalForApply`, inkl. Zeiten, Labels und zusammengesetzter Prompts). Ein gefaelschter oder
+ungueltiger Vorschlag aendert Session, Projekt und History nicht und setzt keine Markierungen. Nur ein
+gueltiger Vorschlag legt pro Abschnitt eine Markierung an (Zeit = Abschnittsstart,
 Label `"<label>: <prompt>"`, hoechstens 120 Zeichen). Das laeuft ueber die neue, rein additive Funktion
 `applyMarkerBatch` in `src/app/session.ts`, die genau einmal das bestehende `withHistory` benutzt. Alle
-Markierungen sind ein einziger Undo Schritt. Marker sind ein bestehendes Projektfeld: `schemaVersion` bleibt 5,
-es wird nichts Neues persistiert. Der Vorschlag selbst liegt nur im Speicher.
+Markierungen sind ein einziger Undo Schritt. Marker sind ein bestehendes Projektfeld: `schemaVersion` bleibt 5.
+Der Vorschlag selbst liegt nur im Speicher. Angewandte Marker werden beim Speichern wie jede andere Markierung
+mitgeschrieben (bestehendes Feld).
 
 ## Nicht gebaut
 

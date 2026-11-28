@@ -8,8 +8,10 @@ import {
   INTENSITY_TOLERANCE,
   isLoopbackBaseUrl,
   isScenePlannerEnabled,
+  normalizePlannerBaseUrl,
   OLLAMA_DEFAULT_BASE_URL,
   OLLAMA_DEFAULT_MODEL,
+  PLANNER_MAX_RESPONSE_BYTES,
   PLANNER_MAX_SECTIONS,
   PLANNER_SEED,
   planScenesWithOllama,
@@ -19,8 +21,9 @@ import {
   type ChatRequest,
   type PlannerOutcome,
   type PlannerTransport,
+  type ScenePlanProposal,
 } from "../../src/ai-video/ollamaScenePlanner";
-import { applySceneProposal, MAX_MARKER_LABEL, proposalToMarkers } from "../../src/ai-video/scenePlannerApply";
+import { applySceneProposal, MAX_MARKER_LABEL, proposalToMarkers, validateProposalForApply } from "../../src/ai-video/scenePlannerApply";
 import type { Section, SectionLabel, StemSectionsResult } from "../../src/ai-video/stemSections";
 import type { SceneSegment, StemBeatSlicerResult } from "../../src/ai-video/stemBeatSlicer";
 import { applyUndo, applyRedo, createSession } from "../../src/app/session";
@@ -120,17 +123,71 @@ describe("scene planner: flag and loopback guard", () => {
     expect(t.calls).toHaveLength(0);
   });
 
-  it("accepts loopback hosts and rejects everything else", () => {
-    for (const u of [OLLAMA_DEFAULT_BASE_URL, "http://localhost:11434/v1", "http://127.1.2.3:8080/v1/", "http://[::1]:11434/v1", "https://127.0.0.1/v1"]) {
-      expect(isLoopbackBaseUrl(u)).toBe(true);
-    }
+  it("accepts only port 11434 on canonical 127.0.0.1 and normalizes localhost / ::1", () => {
     for (const u of [
-      "http://example.com/v1", "http://192.168.1.5:11434/v1", "http://10.0.0.1/v1", "http://0.0.0.0:11434/v1", "http://127.0.0.1.evil.com/v1",
-      "http://localhost.evil.com/v1", "http://user:pw@127.0.0.1:11434/v1", "http://127.0.0.1:11434/v1?x=1", "http://127.0.0.1:11434/v2",
-      "http://127.0.0.1:11434/", "ftp://127.0.0.1/v1", "file:///v1", "", "not a url", "http://127.0.0.256/v1", "http://[::2]/v1",
+      OLLAMA_DEFAULT_BASE_URL,
+      "http://localhost:11434/v1",
+      "http://LOCALHOST:11434/v1",
+      "http://[::1]:11434/v1",
+      "https://127.0.0.1:11434/v1",
+      "http://127.0.0.1:11434/v1/",
+      "http://127.1:11434/v1",
     ]) {
-      expect(isLoopbackBaseUrl(u)).toBe(false);
+      expect(isLoopbackBaseUrl(u), u).toBe(true);
     }
+    expect(normalizePlannerBaseUrl("http://localhost:11434/v1")).toBe("http://127.0.0.1:11434/v1");
+    expect(normalizePlannerBaseUrl("http://[::1]:11434/v1")).toBe("http://127.0.0.1:11434/v1");
+    expect(normalizePlannerBaseUrl("https://127.0.0.1:11434/v1")).toBe("https://127.0.0.1:11434/v1");
+  });
+
+  it("rejects other loopback ports and non 127.0.0.1 hosts", () => {
+    for (const u of ["http://127.0.0.1:7777/v1", "http://127.0.0.1:1421/v1", "http://localhost:7777/v1", "http://[::1]:1421/v1"]) {
+      expect(isLoopbackBaseUrl(u), u).toBe(false);
+    }
+    for (const u of ["http://127.1.2.3:11434/v1", "http://127.0.0.2:11434/v1", "https://127.0.0.1/v1", "http://127.0.0.1/v1"]) {
+      expect(isLoopbackBaseUrl(u), u).toBe(false);
+    }
+  });
+
+  it("rejects the security bypass variants", () => {
+    const bypass = [
+      "http://localhost./v1",
+      "http://localhost.evil.com/v1",
+      "http://127.0.0.1@evil.com/v1",
+      "http://evil.com#@127.0.0.1/v1",
+      "http://[::ffff:127.0.0.1]/v1",
+      "http://[0:0:0:0:0:0:0:1]/v1",
+      "http://0.0.0.0/v1",
+      "http://127.1/v1",
+      "http://2130706433/v1",
+      "http://0x7f.0.0.1/v1",
+      "http://0177.0.0.1/v1",
+      "http://127.0.0.1.nip.io/v1",
+      "http://LOCALHOST/v1",
+      "http://127.0.0.1:11434/v1%2f",
+      "http://127.0.0.1\\@evil.com/v1",
+      "http://127.0.0.1:7777/v1",
+      "http://127.0.0.1:1421/v1",
+      "file:///v1",
+      "http://xn--localhost/v1",
+      "http://localhost%2eevil.com/v1",
+      "http://example.com/v1",
+      "http://192.168.1.5:11434/v1",
+      "http://10.0.0.1/v1",
+      "http://0.0.0.0:11434/v1",
+      "http://127.0.0.1.evil.com/v1",
+      "http://user:pw@127.0.0.1:11434/v1",
+      "http://127.0.0.1:11434/v1?x=1",
+      "http://127.0.0.1:11434/v2",
+      "http://127.0.0.1:11434/",
+      "ftp://127.0.0.1/v1",
+      "",
+      "not a url",
+      "http://127.0.0.256/v1",
+      "http://[::2]/v1",
+    ];
+    expect(bypass.length).toBeGreaterThanOrEqual(24);
+    for (const u of bypass) expect(isLoopbackBaseUrl(u), u).toBe(false);
   });
 
   it("non loopback base URL: NON_LOOPBACK_URL, nothing is called", async () => {
@@ -293,6 +350,14 @@ describe("scene planner: strict validation, fail closed", () => {
     expect(code(JSON.stringify(b2))).toBe("BAD_PROMPT");
     const b3 = good(); b3.sections[0].prompt = "line\u0007bell";
     expect(code(JSON.stringify(b3))).toBe("BAD_PROMPT");
+    for (const ch of ["\u0080", "\u200b", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\ufeff"]) {
+      const bx = good(); bx.sections[0].prompt = `clean${ch}text`;
+      expect(code(JSON.stringify(bx)), ch).toBe("BAD_PROMPT");
+      const ax = good(); ax.anchors.style = `gritty${ch}film`;
+      expect(code(JSON.stringify(ax)), ch).toBe("BAD_ANCHOR");
+      const mx = good(); mx.sections[0].motionText = `moves${ch}in`;
+      expect(code(JSON.stringify(mx)), ch).toBe("BAD_MOTION_TEXT");
+    }
     const c = good(); c.sections[0].camera = "dolly-zoom-of-doom";
     expect(code(JSON.stringify(c))).toBe("BAD_CAMERA");
     for (const v of [-0.1, 1.1, "0.5", null]) {
@@ -379,6 +444,9 @@ describe("scene planner: fetch transport", () => {
     const t = createFetchTransport({ fetchImpl: f });
     expect(await t.chat(req())).toBe("{\"a\":1}");
     expect(seen!.url).toBe("http://127.0.0.1:11434/v1/chat/completions");
+    const tLocal = createFetchTransport({ baseUrl: "http://localhost:11434/v1", fetchImpl: f });
+    await tLocal.chat(req());
+    expect(seen!.url).toBe("http://127.0.0.1:11434/v1/chat/completions");
     expect(seen!.init.method).toBe("POST");
     expect(seen!.init.redirect).toBe("error");
     expect(seen!.init.credentials).toBe("omit");
@@ -395,7 +463,43 @@ describe("scene planner: fetch transport", () => {
     expect(await kind(okFetch("not json"))).toBe("bad_response:null");
     expect(await kind(okFetch({ choices: [] }))).toBe("bad_response:null");
     expect(await kind(okFetch({ choices: [{ message: { content: 5 } }] }))).toBe("bad_response:null");
-    expect(await kind(okFetch("x".repeat(200_001)))).toBe("bad_response:null");
+    expect(await kind(okFetch("x".repeat(PLANNER_MAX_RESPONSE_BYTES + 1)))).toBe("bad_response:null");
+  });
+
+  it("checks Content-Length before reading and caps the body at 256 KB via the reader", async () => {
+    let read = false;
+    const tooLong = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-length": String(PLANNER_MAX_RESPONSE_BYTES + 1) }),
+      body: { getReader() { read = true; throw new Error("body should not be read"); }, cancel: async () => {} },
+    }) as unknown as Response;
+    await expect(createFetchTransport({ fetchImpl: (async () => tooLong()) as unknown as typeof fetch }).chat(req()))
+      .rejects.toMatchObject({ kind: "bad_response" });
+    expect(read).toBe(false);
+
+    const chunks = [new Uint8Array(200_000), new Uint8Array(PLANNER_MAX_RESPONSE_BYTES - 200_000 + 1)];
+    let i = 0;
+    let cancelled = false;
+    const streamFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (i < chunks.length) return { done: false, value: chunks[i++] };
+              return { done: true, value: undefined };
+            },
+            async cancel() { cancelled = true; },
+          };
+        },
+      },
+    }) as unknown as Response;
+    await expect(createFetchTransport({ fetchImpl: (async () => streamFetch()) as unknown as typeof fetch }).chat(req()))
+      .rejects.toMatchObject({ kind: "bad_response" });
+    expect(cancelled).toBe(true);
   });
 
   it("times out and honors an external abort", async () => {
@@ -461,5 +565,35 @@ describe("scene planner: apply via withHistory (undoable, flag gated)", () => {
     applySceneProposal(createSession(createMemoryBlobStore()), p, { enabled: true });
     expect(JSON.stringify(p)).toBe(before);
     expect(p.applied).toBe(false);
+  });
+
+  it("a forged proposal is revalidated and does not add markers or a history entry", async () => {
+    const s = createSession(createMemoryBlobStore());
+    const p = await proposal();
+    expect(validateProposalForApply(p).ok).toBe(true);
+
+    const far = structuredClone(p) as ScenePlanProposal;
+    far.sections[0]!.startTime = 10_000;
+    expect(validateProposalForApply(far).ok).toBe(false);
+    const outFar = applySceneProposal(s, far, { enabled: true });
+    expect(outFar.project).toBe(s.project);
+    expect(outFar.history).toBe(s.history);
+    expect(outFar.project.markers).toHaveLength(0);
+    expect(outFar.error).toMatch(/time|contiguous/i);
+
+    const bidi = structuredClone(p) as ScenePlanProposal;
+    bidi.sections[0]!.prompt = `intro\u202escene`;
+    bidi.sections[0]!.composedPrompt = "will be rejected by the validator";
+    const outBidi = applySceneProposal(s, bidi, { enabled: true });
+    expect(outBidi.project).toBe(s.project);
+    expect(outBidi.history).toBe(s.history);
+    expect(outBidi.project.markers).toHaveLength(0);
+
+    const empty = structuredClone(p) as ScenePlanProposal;
+    (empty as { sections: unknown }).sections = [];
+    const outEmpty = applySceneProposal(s, empty, { enabled: true });
+    expect(outEmpty.project).toBe(s.project);
+    expect(outEmpty.history).toBe(s.history);
+    expect(outEmpty.project.markers).toHaveLength(0);
   });
 });
