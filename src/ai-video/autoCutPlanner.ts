@@ -297,8 +297,14 @@ export function timeToFrame(sec: number, fps: number, rounding: AutoCutRounding)
   return (rounding === "ceil" ? Math.ceil(f - 1e-9) : Math.round(f)) + 0;
 }
 
-function frameToMs(frame: number, fps: number): number {
-  return Math.round((frame * 1000) / fps) + 0;
+/**
+ * Project ms of the start of `frame`, exact for the exporter. The exporter renders frame i at `(i / fps) * 1000` ms (same float
+ * expression, webcodecs.ts) and a clip owns every frame with `time >= startMs`. With `floor` of that very value frame k is
+ * the first frame at or after its own cut: `time_k >= floor(time_k)` and `time_(k-1) = time_k - 1000/fps < floor(time_k)`
+ * for every fps up to 240 (the step is at least 4 ms, the fraction below 1 ms). `Math.round` put 167 of 480 real cuts one frame late.
+ */
+export function frameToMs(frame: number, fps: number): number {
+  return Math.floor((frame / fps) * 1000) + 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -627,7 +633,10 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
   const frameOf = (t: number) => timeToFrame(t, fps, rounding);
   const msOfFrame = (f: number) => frameToMs(f, fps);
   const minShotMs = Math.round(opt.minShotSec * 1000);
-  const shotMsBetween = (t0: number, t1: number) => msOfFrame(frameOf(t1)) - msOfFrame(frameOf(t0));
+  // The minimum shot rule decides with the rounded frame length (as before the exact conversion), so the cut structure and
+  // the shot count do not depend on the 1 ms floor of `frameToMs`. A shot can end up 1 ms below `minShotSec`.
+  const roundedMsOfFrame = (f: number) => Math.round((f * 1000) / fps);
+  const shotMsBetween = (t0: number, t1: number) => roundedMsOfFrame(frameOf(t1)) - roundedMsOfFrame(frameOf(t0));
 
   // Segment boundaries: interior section starts snap to the nearest beat.
   const segsRaw: Seg[] = sections.map((s, i) => ({

@@ -83,3 +83,15 @@ Fallback (`core/visualizer.ts`). Der Planer legt nichts auf die Timeline.
 Mit `SBS_MIX_WAV` (Full Mix als WAV, ausserhalb des Repos, zum Beispiel
 `ffmpeg -i song.mp3 -ac 2 -ar 48000 /tmp/autocut-wav/mix.wav`) laeuft ein zusaetzlicher Test und gibt die
 Schnittzahl pro Abschnitt aus. Ohne die Datei wird er uebersprungen. Es liegt keine Audiodatei im Repo.
+
+### Frame genau fuer den Export
+
+Der Export rendert Frame `i` bei `(i / fps) * 1000` ms und ein Clip gehoert zu allen Frames mit `Zeit >= startMs`. Die Plan Zeit eines
+Frames ist deshalb `floor((frame / fps) * 1000)` (`frameToMs`, derselbe Gleitkomma Ausdruck wie im Export). Frame `k` ist dann
+immer der erste Frame an oder nach seinem Schnitt. Vorher rundete `Math.round` auf ganze ms, und ein Teil der Schnitte (beim
+Echtsong 169 von 480) begann einen Frame zu spaet. Ein Test beweist das fuer jeden Frame bis 24 h bei 24, 25, 30 und 60 fps
+(und fuer weitere Raten bis 240 fps eine Stunde lang). Die Schnittstruktur (Anzahl der Schnitte) bleibt gleich, denn die
+Mindestlaenge pro Schnitt wird weiter mit gerundeten ms entschieden. Ein Schnitt kann dadurch 1 ms unter `minShotSec` liegen.
+Mit `timelineOffsetMs` gilt die Genauigkeit, wenn der Offset selbst auf einem Frame liegt. Die Plan Hashes haben sich damit
+absichtlich geaendert (Echtsong, 481 Schnitte): nearest `9d4f4b316f54375c` zu `6246467f608f4596`, ceil `9fac40487413ea4f`
+zu `8c7218e6cf6895af`.

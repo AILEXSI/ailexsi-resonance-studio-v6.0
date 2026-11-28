@@ -57,6 +57,8 @@ function fnv(text: string): string {
 }
 
 describe("R1b: pool pick by index keeps every pick of the list based version", () => {
+  // Digest pinned from the list based pick over frameToMs = Math.round (2ff6bf7c, equal to the index version); it moved to
+  // 5301b314 because frameToMs became exact (floor): shot ms differ by up to 1 ms, the pick logic is the same.
   it("1500 seeded plans (ties, short assets, images, audio, missing, repeats) give the pinned digest", () => {
     const parts: string[] = [];
     for (let seed = 1; seed <= 1500; seed++) {
@@ -64,7 +66,7 @@ describe("R1b: pool pick by index keeps every pick of the list based version", (
       const r = planAutoCut(input, options);
       parts.push(r.ok ? autoCutPlanHash(r.plan) : r.error.code);
     }
-    expect(fnv(parts.join("|"))).toBe("2ff6bf7c");
+    expect(fnv(parts.join("|"))).toBe("5301b314");
   });
 
   it("never repeats the previous asset when there is a choice and covers each pool entry", () => {
