@@ -3,7 +3,15 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../src/app/App";
 import { BeatSlicerLab } from "../../src/ui/beat-slicer-lab/BeatSlicerLab";
-import { formatTime, runLabPipeline } from "../../src/ui/beat-slicer-lab/labModel";
+import {
+  MAX_DURATION_SEC,
+  MAX_STEM_FILE_BYTES,
+  STEM_FILE_TOO_LARGE_MESSAGE,
+  STEM_TOO_LONG_MESSAGE,
+  STEM_TOO_MANY_MESSAGE,
+  formatTime,
+  runLabPipeline,
+} from "../../src/ui/beat-slicer-lab/labModel";
 import type { LabAudioContext } from "../../src/ui/beat-slicer-lab/labAudio";
 import { labKickBuffer } from "./beat-slicer-lab-signal";
 import "../../src/styles.css";
@@ -78,6 +86,47 @@ function setSelect(sel: HTMLSelectElement, value: string): void {
   setter.call(sel, value);
   sel.dispatchEvent(new Event("change", { bubbles: true }));
 }
+
+function fileWithSize(name: string, size: number): File {
+  const f = new File([new Uint8Array(4)], name, { type: "audio/wav" });
+  Object.defineProperty(f, "size", { configurable: true, value: size });
+  return f;
+}
+
+function setInputFiles(input: HTMLInputElement, files: File[]): void {
+  Object.defineProperty(input, "files", { configurable: true, value: files });
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+async function waitFor(predicate: () => boolean, steps = 40): Promise<void> {
+  for (let i = 0; i < steps; i++) {
+    if (predicate()) return;
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+  throw new Error("timed out waiting for condition");
+}
+
+function press(key: string, opts: KeyboardEventInit = {}): void {
+  document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts }));
+}
+
+function playButton(host: HTMLElement): HTMLButtonElement | undefined {
+  return [...host.querySelectorAll<HTMLButtonElement>('[data-testid="transport"] button')].find((b) => b.textContent?.trim() === "Play");
+}
+
+function markerFlags(host: HTMLElement): number {
+  return host.querySelectorAll(".marker-flag").length;
+}
+
+const longBuffer = {
+  sampleRate: 1000,
+  numberOfChannels: 1,
+  length: 1000 * (MAX_DURATION_SEC + 1),
+  duration: MAX_DURATION_SEC + 1,
+  getChannelData: () => new Float32Array(1),
+};
 
 describe("BeatSlicerLab component", () => {
   let host: HTMLDivElement | undefined;
@@ -164,6 +213,67 @@ describe("BeatSlicerLab component", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("rejects too large, too long and too many stems without decoding extras", async () => {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const decode = vi.fn(async (file: File) => {
+      if (file.name.startsWith("long")) return longBuffer as typeof kick;
+      return kick;
+    });
+    await act(async () => {
+      root!.render(<BeatSlicerLab open decode={decode} />);
+    });
+    const input = host.querySelector<HTMLInputElement>('[data-testid="beat-lab-input"]')!;
+
+    await act(async () => setInputFiles(input, [fileWithSize("huge.wav", MAX_STEM_FILE_BYTES + 1)]));
+    await flush();
+    expect(decode).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="beat-lab-stem"]')?.textContent).toContain(STEM_FILE_TOO_LARGE_MESSAGE);
+
+    await act(async () => setInputFiles(input, [fileWithSize("long.wav", 16)]));
+    await flush();
+    expect(decode).toHaveBeenCalledTimes(1);
+    const longRow = [...host.querySelectorAll('[data-testid="beat-lab-stem"]')].find((r) => r.textContent?.includes("long.wav"));
+    expect(longRow?.textContent).toContain(STEM_TOO_LONG_MESSAGE);
+    expect(longRow?.textContent).not.toContain("Hz");
+
+    decode.mockClear();
+    const many = Array.from({ length: 9 }, (_, i) => fileWithSize(`ok-${i}.wav`, 16));
+    await act(async () => setInputFiles(input, many));
+    await flush();
+    // previous 2 error stems, room = 6, overflow = 3, overflow rows appended
+    expect(decode).toHaveBeenCalledTimes(6);
+    expect(host.querySelector('[data-testid="beat-lab-stem-limit"]')?.textContent).toBe(STEM_TOO_MANY_MESSAGE);
+    const rows = [...host.querySelectorAll('[data-testid="beat-lab-stem"]')];
+    expect(rows.length).toBe(2 + 6 + 3);
+    expect(rows.filter((r) => r.textContent?.includes(STEM_TOO_MANY_MESSAGE)).length).toBe(3);
+  });
+
+  it("clears a stale analysis when the drums stem changes from A to B", async () => {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const decode = vi.fn(async () => kick);
+    await act(async () => {
+      root!.render(<BeatSlicerLab open decode={decode} />);
+    });
+    const input = host.querySelector<HTMLInputElement>('[data-testid="beat-lab-input"]')!;
+    await act(async () => setFiles(input, ["Song (Drums).wav", "Song (Bass).wav"]));
+    await flush();
+    await act(async () => host!.querySelector<HTMLButtonElement>('[data-testid="beat-lab-analyze"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="beat-lab-stats"]')).toBeTruthy();
+    const roles = host.querySelectorAll<HTMLSelectElement>('[data-testid="beat-lab-role"]');
+    expect(roles[0].value).toBe("drums");
+    expect(roles[1].value).toBe("bass");
+    await act(async () => setSelect(roles[1], "drums"));
+    expect(roles[0].value).toBe("other");
+    expect(roles[1].value).toBe("drums");
+    expect(host.querySelector('[data-testid="beat-lab-stats"]')).toBeNull();
+    expect(host.querySelector('[data-testid="beat-lab-validation"]')?.getAttribute("data-code")).toBe("OK");
+  });
+
   it("renders nothing when closed", async () => {
     host = document.createElement("div");
     document.body.appendChild(host);
@@ -186,7 +296,7 @@ describe("Beat-Slicer Lab entry in the Studio", () => {
     root = undefined;
   });
 
-  it("toolbar button opens the lab, Escape closes it, editor keys are blocked while open", async () => {
+  it("toolbar button opens the lab, editor keys are blocked while open and work when closed", async () => {
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -198,20 +308,78 @@ describe("Beat-Slicer Lab entry in the Studio", () => {
     expect(host.querySelector('[data-group="file"]')?.contains(btn)).toBe(false);
     expect(host.querySelector('[data-testid="beat-lab"]')).toBeNull();
     await act(async () => btn!.click());
+    await waitFor(() => Boolean(host!.querySelector('[data-testid="beat-lab"]')));
+    expect(host.querySelector('[data-testid="shortcuts"]')).toBeNull();
+
+    const statusOf = () => host!.querySelector('[data-testid="status"]')?.textContent ?? "";
+    const initialStatus = statusOf();
+    expect(playButton(host!)?.disabled).toBe(false);
+    expect(host.querySelector('[data-testid="project-dirty"]')).toBeNull();
+
+    await act(async () => {
+      press("?");
+      press(" ");
+      press("Delete");
+      press("z", { ctrlKey: true });
+      press("s");
+      press("m");
+    });
+    expect(host.querySelector('[data-testid="shortcuts"]')).toBeNull();
     expect(host.querySelector('[data-testid="beat-lab"]')).toBeTruthy();
-    expect(host.querySelector('[data-testid="shortcuts"]')).toBeNull();
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true }));
-    });
-    expect(host.querySelector('[data-testid="shortcuts"]')).toBeNull();
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    expect(host.querySelector('[data-testid="beat-lab"]')).toBeNull();
-    // Control: with the lab closed the same key opens the shortcuts again.
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true }));
-    });
-    expect(host.querySelector('[data-testid="shortcuts"]')).toBeTruthy();
+    expect(playButton(host!)?.disabled).toBe(false);
+    expect(host.querySelector('[data-testid="project-dirty"]')).toBeNull();
+    expect(markerFlags(host!)).toBe(0);
+    expect(statusOf()).toBe(initialStatus);
+    expect(statusOf()).not.toContain("Split");
+    expect(statusOf()).not.toContain("No clip selected");
+
+    // Escape must not reach window bubble listeners (Timeline overflow / VIS).
+    let bubbleEscapes = 0;
+    const onBubble = (e: KeyboardEvent) => {
+      if (e.key === "Escape") bubbleEscapes += 1;
+    };
+    window.addEventListener("keydown", onBubble);
+    try {
+      await act(async () => press("Escape"));
+      expect(host.querySelector('[data-testid="beat-lab"]')).toBeNull();
+      expect(bubbleEscapes).toBe(0);
+      expect(statusOf()).toBe(initialStatus);
+      expect(host.querySelector('[data-testid="project-dirty"]')).toBeNull();
+
+      await act(async () => press("s"));
+      expect(statusOf()).toContain("Split rejected");
+      expect(statusOf()).toContain("No selected clip under playhead");
+
+      await act(async () => {
+        (document.activeElement instanceof HTMLElement ? document.activeElement : null)?.blur();
+        press("z", { ctrlKey: true });
+      });
+      expect(statusOf()).toContain("Nothing to undo");
+
+      await act(async () => {
+        (document.activeElement instanceof HTMLElement ? document.activeElement : null)?.blur();
+        press("m");
+      });
+      expect(host.querySelector('[data-testid="project-dirty"]')).toBeTruthy();
+      expect(markerFlags(host!)).toBe(1);
+
+      await act(async () => {
+        (document.activeElement instanceof HTMLElement ? document.activeElement : null)?.blur();
+        press("Delete");
+      });
+      expect(markerFlags(host!)).toBe(0);
+      expect(statusOf()).toContain("Marker deleted");
+
+      await act(async () => press(" ", { code: "Space" }));
+      expect(playButton(host!)?.disabled).toBe(true);
+
+      await act(async () => press("?"));
+      expect(host.querySelector('[data-testid="shortcuts"]')).toBeTruthy();
+
+      await act(async () => press("Escape"));
+      expect(bubbleEscapes).toBe(1);
+    } finally {
+      window.removeEventListener("keydown", onBubble);
+    }
   });
 });

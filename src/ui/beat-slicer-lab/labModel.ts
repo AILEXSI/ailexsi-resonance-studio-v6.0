@@ -9,6 +9,7 @@
 import {
   analyzeStemBuffer,
   mixToMono,
+  MAX_DURATION_SEC,
   type AudioBufferLike,
   type StemBeatSlicerResult,
 } from "../../ai-video/stemBeatSlicer.ts";
@@ -29,6 +30,47 @@ export const STEM_ROLE_LABELS: Readonly<Record<StemRole, string>> = Object.freez
 });
 
 export const STEM_ROLES: readonly StemRole[] = ["drums", "bass", "vocals", "music", "other"];
+
+/** Compressed file size cap (checked before arrayBuffer / decode). 256 MB. */
+export const MAX_STEM_FILE_BYTES = 256 * 1024 * 1024;
+/** Maximum stems held in the lab at once. */
+export const MAX_STEMS = 8;
+/** Re-export of the slicer duration cap (20 min), applied to every decoded stem. */
+export { MAX_DURATION_SEC };
+
+export const STEM_FILE_TOO_LARGE_MESSAGE = "Datei ist zu gross (maximal 256 MB).";
+export const STEM_TOO_LONG_MESSAGE = `Audio ist zu lang (maximal ${MAX_DURATION_SEC} s).`;
+export const STEM_TOO_MANY_MESSAGE = "Maximal 8 Stems. Diese Datei wurde nicht geladen.";
+
+export function assertStemFileSize(size: number): void {
+  if (size > MAX_STEM_FILE_BYTES) throw new Error(STEM_FILE_TOO_LARGE_MESSAGE);
+}
+
+export function durationOfBuffer(buffer: { duration?: number; length: number; sampleRate: number }): number {
+  if (typeof buffer.duration === "number" && Number.isFinite(buffer.duration)) return buffer.duration;
+  return buffer.sampleRate > 0 ? buffer.length / buffer.sampleRate : 0;
+}
+
+export function assertStemDuration(buffer: { duration?: number; length: number; sampleRate: number }): void {
+  if (durationOfBuffer(buffer) > MAX_DURATION_SEC) throw new Error(STEM_TOO_LONG_MESSAGE);
+}
+
+export interface StemImportPlan {
+  accepted: File[];
+  overflow: File[];
+  /** Overflow rows (error, not decoded) are appended only when the list was still under the cap. */
+  appendOverflowRows: boolean;
+}
+
+/** Splits a file batch into slots that may be loaded and files that exceed MAX_STEMS. */
+export function planStemImport(currentCount: number, files: readonly File[]): StemImportPlan {
+  const room = Math.max(0, MAX_STEMS - currentCount);
+  return {
+    accepted: files.slice(0, room) as File[],
+    overflow: files.slice(room) as File[],
+    appendOverflowRows: currentCount < MAX_STEMS && files.length > room,
+  };
+}
 
 export type StemStatus = "decoding" | "ready" | "error";
 

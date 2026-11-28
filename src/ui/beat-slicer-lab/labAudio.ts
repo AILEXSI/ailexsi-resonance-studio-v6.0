@@ -8,7 +8,13 @@
  */
 
 import type { AudioBufferLike } from "../../ai-video/stemBeatSlicer.ts";
-import { synthClick, type ClickKind, type ScheduledClick } from "./labModel.ts";
+import {
+  assertStemDuration,
+  assertStemFileSize,
+  synthClick,
+  type ClickKind,
+  type ScheduledClick,
+} from "./labModel.ts";
 
 export const LAB_DECODE_SAMPLE_RATE = 48000;
 
@@ -19,12 +25,20 @@ type OfflineCtor = new (channels: number, length: number, sampleRate: number) =>
 };
 
 export const decodeStemFile: StemDecoder = async (file) => {
+  assertStemFileSize(file.size);
   const g = globalThis as unknown as { OfflineAudioContext?: OfflineCtor; webkitOfflineAudioContext?: OfflineCtor };
   const Ctor = g.OfflineAudioContext ?? g.webkitOfflineAudioContext;
   if (!Ctor) throw new Error("Web Audio ist in dieser Umgebung nicht verfuegbar.");
   const data = await file.arrayBuffer();
   const ctx = new Ctor(2, 1, LAB_DECODE_SAMPLE_RATE);
-  return await ctx.decodeAudioData(data);
+  const buffer = await ctx.decodeAudioData(data);
+  try {
+    assertStemDuration(buffer);
+  } catch (err) {
+    // Drop the decoded buffer: do not return it so the caller cannot retain it.
+    throw err;
+  }
+  return buffer;
 };
 
 /** Minimal AudioContext surface the player needs (injectable for tests). */
@@ -67,6 +81,7 @@ export interface LabPlayer {
 export function createLabPlayer(factory: LabAudioContextFactory = createBrowserAudioContext): LabPlayer {
   let ctx: LabAudioContext | null = null;
   let nodes: AudioBufferSourceNode[] = [];
+  let mixGainNode: GainNode | null = null;
   let startCtx = 0;
   let startTrack = 0;
   let playing = false;
@@ -100,6 +115,14 @@ export function createLabPlayer(factory: LabAudioContextFactory = createBrowserA
       }
     }
     nodes = [];
+    if (mixGainNode) {
+      try {
+        mixGainNode.disconnect();
+      } catch {
+        // already disconnected
+      }
+      mixGainNode = null;
+    }
     playing = false;
   };
 
@@ -114,6 +137,7 @@ export function createLabPlayer(factory: LabAudioContextFactory = createBrowserA
       const mixGain = c.createGain();
       mixGain.gain.value = buffers.length > 1 ? 1 / Math.sqrt(buffers.length) : 1;
       mixGain.connect(c.destination);
+      mixGainNode = mixGain;
       for (const b of buffers) {
         const src = c.createBufferSource();
         src.buffer = toAudioBuffer(c, b);

@@ -7,9 +7,13 @@ unveraendert, das Projekt Schema (schemaVersion 5) ist unberuehrt, nichts wird p
 ## Oeffnen
 
 Toolbar Knopf **Beat-Slicer Labor** (eigene Toolbar Gruppe `data-group="lab"`). Die Seite
-erscheint als Overlay ueber dem Studio. **Escape** oder **×** schliesst sie. Solange sie offen ist,
-sind die Editor Tastenkuerzel des Studios aus (sonst wuerden z. B. S oder Leertaste im verdeckten
-Arrange wirken). Beim Schliessen werden geladene Stems und Analysen verworfen.
+wird erst beim Oeffnen per `React.lazy` und `Suspense` geladen, damit der Slicer nicht im
+Hauptchunk liegt. Sie erscheint als Overlay ueber dem Studio. **Escape** oder **×** schliesst sie.
+Escape wird in der Capture Phase auf `window` mit `stopPropagation` gehalten, damit ein offenes
+Timeline Overflow- oder VIS Menue nicht gleichzeitig zugeht (Timeline.tsx bleibt unangetastet).
+Solange das Labor offen ist, sind die Editor Tastenkuerzel des Studios aus (sonst wuerden z. B. S
+oder Leertaste im verdeckten Arrange wirken). Beim Schliessen werden geladene Stems und Analysen
+verworfen.
 
 ## Ablauf
 
@@ -25,7 +29,9 @@ Arrange wirken). Beim Schliessen werden geladene Stems und Analysen verworfen.
    Frame Regeln nicht gegen echte Builds geprueft sind. Ein Profilwechsel fuehrt die Analyse fuer
    das neue Profil aus (Ergebnis pro Drums Stem und Profil im Speicher zwischengespeichert).
 4. **Analysieren**: nur der Drums Stem geht in den Slicer. Die anderen Stems dienen nur dem
-   optionalen Abspielmix (Haken "Im Mix").
+   optionalen Abspielmix (Haken "Im Mix"). Wechselt der Drums Stem von A nach B (auch wenn ein
+   anderer Stem als Drums markiert wird und der vorherige automatisch auf Sonstiges faellt),
+   wird das angezeigte Ergebnis verworfen.
 5. **Anzeige**: BPM, BPM Konfidenz, Downbeat Konfidenz, Status, Anzahl Beats, Downbeats, Szenen,
    Profil und alle Warnungen des Slicers. Wellenform (Min/Max des Drums Stems) mit Markern:
    grau Beat, gelb Downbeat, rot Szenenschnitt, gruen dicke Linie plus Etikett **Takt 1**,
@@ -48,6 +54,14 @@ werden **angezeigte** Beat, Downbeat und Schnitt Marker, Klicks und Sprungziele 
 verschoben (begrenzt auf 0 bis Dauer, Versatz begrenzt auf plus minus 250 ms). Das
 Analyseergebnis selbst wird nicht veraendert; die Szenenliste zeigt weiter die Analysezeiten,
 Frames und Rest beziehen sich auf die Analyse.
+
+## Grenzen (Hardening)
+
+* Dateigroesse: vor `arrayBuffer()` wird `file.size` gegen **256 MB** (`MAX_STEM_FILE_BYTES`) geprueft. Groessere Dateien werden nicht gelesen, Status "error", Meldung "Datei ist zu gross (maximal 256 MB)."
+* Dauer: nach dem Dekodieren, fuer **jeden** Stem (nicht nur Drums), darf `buffer.duration` nicht groesser sein als `MAX_DURATION_SEC` (1200 s, dieselbe Konstante wie der Slicer). Der Buffer wird verworfen, Status "error", Meldung "Audio ist zu lang (maximal 1200 s)."
+* Anzahl: hoechstens **8 Stems** (`MAX_STEMS`). Weitere Dateien werden nicht dekodiert; Status "error" und Meldung "Maximal 8 Stems. Diese Datei wurde nicht geladen."
+* Dekodieren laeuft **nacheinander**, nicht parallel, damit mehrere grosse Dateien nicht gleichzeitig RAM fuellen.
+* `stop()` trennt den Mix `GainNode` (`mixGain.disconnect()`), damit Play/Stop keinen Node Leak erzeugt.
 
 ## Rechnen im Hintergrund
 

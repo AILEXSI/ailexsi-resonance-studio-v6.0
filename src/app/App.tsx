@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { assetById, clipById, type TrackId } from "../core/models";
 import { canAddAudioTrack, canRemoveAudioTrack } from "../core/audio-tracks";
 import { MEDIA_FILE_ACCEPT, preferredTrackForAsset } from "../core/media";
@@ -70,7 +70,6 @@ import { Mixer, type MixPeaks } from "../ui/mixer/Mixer";
 import { ProjectFilePanel } from "../ui/project-file/ProjectFilePanel";
 import { Toolbar } from "../ui/toolbar/Toolbar";
 import { ShortcutsOverlay } from "../ui/shortcuts/ShortcutsOverlay";
-import { BeatSlicerLab } from "../ui/beat-slicer-lab/BeatSlicerLab";
 import { ExportDialog } from "../ui/export/ExportDialog";
 import {
   applyFit,
@@ -168,6 +167,8 @@ import {
   type LaneHeightGroup,
   type LaneHeights,
 } from "../core/layout-prefs";
+
+const BeatSlicerLab = lazy(() => import("../ui/beat-slicer-lab/BeatSlicerLab"));
 
 export function App() {
   const [session, setSession] = useState<Session>(() => createSession());
@@ -436,6 +437,9 @@ export function App() {
       if (beatLabOpenRef.current) {
         if (e.key === "Escape") {
           e.preventDefault();
+          // Capture on window runs before bubble listeners (Timeline overflow / VIS).
+          // Only Escape is stopped, so Lab inputs still receive other keys.
+          e.stopPropagation();
           setBeatLabOpen(false);
         }
         return;
@@ -1865,7 +1869,11 @@ export function App() {
       />
 
       <ShortcutsOverlay open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      <BeatSlicerLab open={beatLabOpen} onClose={() => setBeatLabOpen(false)} />
+      {beatLabOpen ? (
+        <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
+          <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} />
+        </Suspense>
+      ) : null}
 
       <footer className="status" data-testid="status">
         <span>{session.status}</span>

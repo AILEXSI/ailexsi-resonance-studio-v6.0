@@ -13,8 +13,12 @@ import {
   DEFAULT_LAB_PROFILE,
   LAB_PROFILES,
   MAX_BASS_OFFSET_MS,
+  MAX_STEM_FILE_BYTES,
+  STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_ROLES,
   STEM_ROLE_LABELS,
+  STEM_TOO_MANY_MESSAGE,
+  assertStemDuration,
   buildClickEvents,
   buildDisplayMarkers,
   buildSceneRows,
@@ -22,6 +26,7 @@ import {
   createAnalysisCache,
   formatTime,
   guessStemRole,
+  planStemImport,
   rangeInView,
   runLabPipelineAsync,
   scheduleClicks,
@@ -87,11 +92,15 @@ function BeatSlicerLabBody({
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [viewId, setViewId] = useState("all");
+  const [stemLimitWarning, setStemLimitWarning] = useState<string | null>(null);
 
   const cacheRef = useRef(createAnalysisCache());
   const playerRef = useRef<LabPlayer | null>(null);
   const runIdRef = useRef(0);
+  const stemsRef = useRef<LabStem[]>([]);
+  const decodeChainRef = useRef(Promise.resolve());
 
+  stemsRef.current = stems;
   const validation = useMemo(() => validateStems(stems), [stems]);
   const drums = validation.drums;
 
@@ -106,25 +115,75 @@ function BeatSlicerLabBody({
     (files: FileList | File[]) => {
       const list = Array.from(files);
       if (list.length === 0) return;
-      const added: LabStem[] = list.map((f) => ({
-        id: `stem-${++stemSeq}`,
-        name: f.name,
-        role: guessStemRole(f.name),
-        status: "decoding",
-        buffer: null,
-        error: null,
-        inMix: false,
-      }));
-      setStems((s) => [...s, ...added]);
-      list.forEach((file, i) => {
-        const id = added[i].id;
-        decode(file).then(
-          (buffer) => setStems((s) => s.map((x) => (x.id === id ? { ...x, status: "ready", buffer } : x))),
-          (err: unknown) =>
-            setStems((s) =>
-              s.map((x) => (x.id === id ? { ...x, status: "error", error: err instanceof Error ? err.message : String(err) } : x)),
-            ),
-        );
+      const plan = planStemImport(stemsRef.current.length, list);
+      setStemLimitWarning(plan.overflow.length > 0 ? STEM_TOO_MANY_MESSAGE : null);
+      const added: LabStem[] = [];
+      const toDecode: { id: string; file: File }[] = [];
+      for (const f of plan.accepted) {
+        const id = `stem-${++stemSeq}`;
+        if (f.size > MAX_STEM_FILE_BYTES) {
+          added.push({
+            id,
+            name: f.name,
+            role: guessStemRole(f.name),
+            status: "error",
+            buffer: null,
+            error: STEM_FILE_TOO_LARGE_MESSAGE,
+            inMix: false,
+          });
+        } else {
+          added.push({
+            id,
+            name: f.name,
+            role: guessStemRole(f.name),
+            status: "decoding",
+            buffer: null,
+            error: null,
+            inMix: false,
+          });
+          toDecode.push({ id, file: f });
+        }
+      }
+      if (plan.appendOverflowRows) {
+        for (const f of plan.overflow) {
+          added.push({
+            id: `stem-${++stemSeq}`,
+            name: f.name,
+            role: guessStemRole(f.name),
+            status: "error",
+            buffer: null,
+            error: STEM_TOO_MANY_MESSAGE,
+            inMix: false,
+          });
+        }
+      }
+      if (added.length === 0) return;
+      const next = [...stemsRef.current, ...added];
+      stemsRef.current = next;
+      setStems(next);
+      if (toDecode.length === 0) return;
+      decodeChainRef.current = decodeChainRef.current.then(async () => {
+        for (const item of toDecode) {
+          try {
+            const buffer = await decode(item.file);
+            assertStemDuration(buffer);
+            setStems((s) => {
+              const updated = s.map((x) => (x.id === item.id ? { ...x, status: "ready" as const, buffer, error: null } : x));
+              stemsRef.current = updated;
+              return updated;
+            });
+          } catch (err: unknown) {
+            setStems((s) => {
+              const updated = s.map((x) =>
+                x.id === item.id
+                  ? { ...x, status: "error" as const, buffer: null, error: err instanceof Error ? err.message : String(err) }
+                  : x,
+              );
+              stemsRef.current = updated;
+              return updated;
+            });
+          }
+        }
       });
     },
     [decode],
@@ -165,18 +224,26 @@ function BeatSlicerLabBody({
     [drums, schedule],
   );
 
-  // A different drums stem invalidates the shown result.
+  // A different drums stem (including A to B in one update) invalidates the shown result.
   const drumsId = drums?.id ?? null;
   useEffect(() => {
-    setResult((r) => (r && drumsId ? r : null));
+    setResult(null);
+    setAnalyzing(false);
+    setAnalysisError(null);
+    runIdRef.current += 1;
     if (!drumsId) cacheRef.current.clear();
   }, [drumsId]);
 
   const setRole = (id: string, role: StemRole) => {
     stopPlayback();
     cacheRef.current.clear();
-    setResult(null);
-    setStems((s) => s.map((x) => (x.id === id ? { ...x, role } : x)));
+    setStems((s) =>
+      s.map((x) => {
+        if (x.id === id) return { ...x, role };
+        if (role === "drums" && x.role === "drums") return { ...x, role: "other" as const };
+        return x;
+      }),
+    );
   };
   const removeStem = (id: string) => {
     stopPlayback();
@@ -326,6 +393,11 @@ function BeatSlicerLabBody({
             <span className={validation.ok ? "beat-lab-ok" : "beat-lab-warn"} data-testid="beat-lab-validation" data-code={validation.code}>
               {validation.message}
             </span>
+            {stemLimitWarning ? (
+              <span className="beat-lab-warn" data-testid="beat-lab-stem-limit">
+                {stemLimitWarning}
+              </span>
+            ) : null}
           </div>
           {stems.length > 0 ? (
             <table className="beat-lab-stem-table">
@@ -552,3 +624,5 @@ function BeatSlicerLabBody({
     </div>
   );
 }
+
+export default BeatSlicerLab;
