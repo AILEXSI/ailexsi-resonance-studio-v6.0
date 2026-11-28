@@ -169,7 +169,7 @@ Ablauf (`applySongAndAutoCut` in `src/app/autoCutSong.ts`), alles in **einem** R
 1. Song Datei lesen. Es gilt immer der fertige Song (Rolle Song/Mix). Ist nur ein Drums Stem geladen, wird dieser genommen und das Ergebnis warnt.
 2. Der Song kommt als Audio Medium ins Projekt (vorhandener Import und Blob Speicher) und liegt auf **A1 bei 0**. Doppelte Importe werden erkannt (Name, Groesse, Dauer): derselbe Song wird nur einmal importiert.
 3. Ist A1 im Songbereich belegt, bricht der Auto-Cut mit einer deutschen Fehlermeldung ab. Mit **Vorhandenes ersetzen** werden fremde A1 Clips entfernt (gesperrte oder verknuepfte Clips bleiben ein Fehler).
-4. Plan mit den Standardwerten (Quelle auto, Rundung nearest, Drop Schwelle 0,75) aus dem Medienpool des Projekts, danach `applyAutoCut`. Fehler werden vor dem Import geprueft: bei einem Fehler wird nichts importiert und nichts veraendert.
+4. Plan mit den Standardwerten (Quelle auto, Rundung `nearest` ist die Voreinstellung, `ceil` ist im Labor waehlbar und Martins Entscheidung dazu ist offen, Drop Schwelle 0,75) aus dem Medienpool des Projekts, danach `applyAutoCut`. Fehler werden vor dem Import geprueft: bei einem Fehler wird nichts importiert und nichts veraendert.
 5. Die Laenge der Song Datei muss zur Analyse passen (Toleranz 1 s), sonst Fehler.
 
 Optionen: **Rundung** (Naechster Frame oder Aufrunden) und **Vorhandenes ersetzen**. Ein zweiter Klick ohne Haken scheitert geschlossen, weil der Schnittbereich nicht mehr leer ist.
@@ -177,3 +177,22 @@ Optionen: **Rundung** (Naechster Frame oder Aufrunden) und **Vorhandenes ersetze
 Warum der Song auf A1 liegen muss: Vorschau und Export bilden das VIS Signal aus dem gemischten Audio der Projektspuren. Ohne Audio Clip laeuft der synthetische 120 BPM Fallback. Mit dem Song auf A1 liest VIS den echten Analyser Vektor (Test `auto-cut-vis-analyser.test.ts`).
 
 Die Planung dauert beim echten Song etwa 1 ms und laeuft deshalb im Hauptthread (kein Worker noetig).
+
+### Song Pruefung, A1 und Aufraeumen im Labor (PR-C Nachbesserung)
+
+- `applyAutoCut` bekommt `song: { assetId, durationMs }` des Songs auf A1, im Probelauf (vor dem Import) und beim echten Anwenden.
+  Passt der Plan nicht zur Song Datei (anderes Ende um mehr als einen Frame, Song fehlt), kommt `AUTOCUT_SONG_MISMATCH` mit deutschem Text,
+  vor jedem Import.
+- Warnungen aus der Apply Summary erscheinen im Labor als deutsche Zeilen unter dem Ergebnis: V1 stumm geschaltet (mit Zahl der betroffenen
+  eigenen Clips), Clips ueber VIS Schnitten (V1 oder V2), Clips auf V2 vor neuen V1 Schnitten.
+- A1: Mit `Vorhandenes ersetzen` werden fremde A1 Clips im Songbereich wie auf V1 behandelt: Clips ganz im Bereich entfallen, Clips, die
+  herausragen, werden gekuerzt und behalten ihre ID (ein Clip ueber den ganzen Bereich wird geteilt, rechter Teil `<id>~r`). Alles im selben
+  Rueckgaengig Schritt. Ohne den Haken bricht der Lauf mit `AUTOCUT_A1_BELEGT` ab, auch wenn der Song schon auf A1 liegt. Gesperrte oder
+  verknuepfte Clips bleiben `AUTOCUT_A1_GESPERRT` und `AUTOCUT_A1_VERKNUEPFT`.
+- Speicherfehler (zum Beispiel Quota) beim Ablegen des Songs: `AUTOCUT_SPEICHER_FEHLER` mit festem deutschem Text, ohne die rohe Meldung. Die
+  Object URL wird freigegeben, das Projekt bleibt unveraendert.
+- Verwirft die App ein Ergebnis (Projekt wurde waehrend des Laufs geaendert), ruft sie `cleanup()` des Ergebnisses auf: der frisch abgelegte
+  Song Blob wird geloescht und die Object URL freigegeben. Ein Ergebnis ohne Projektwechsel wird auf die aktuelle Session angewendet, damit
+  Auswahl und andere Ansichtsdaten erhalten bleiben.
+- `findExistingSong` laedt weiter die Blobs gleichnamiger Audio Assets, um die Groesse zu vergleichen: Assets tragen keine Groesse als
+  Metadaten, der Blob Store hat keine reine Groessen Abfrage (offen).

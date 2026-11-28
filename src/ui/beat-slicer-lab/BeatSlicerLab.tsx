@@ -377,7 +377,7 @@ function BeatSlicerLabBody({
   const [cutRounding, setCutRounding] = useState<AutoCutRounding>("nearest");
   const [cutReplace, setCutReplace] = useState(false);
   const [cutBusy, setCutBusy] = useState(false);
-  const [cutOutcome, setCutOutcome] = useState<{ ok: boolean; message: string } | null>(null);
+  const [cutOutcome, setCutOutcome] = useState<{ ok: boolean; message: string; warnings: string[] } | null>(null);
   const cutSong = useMemo(() => pickAutoCutSong(stems), [stems]);
   useEffect(() => {
     setCutOutcome(null);
@@ -387,16 +387,16 @@ function BeatSlicerLabBody({
     if (!onAutoCut || cutBusy) return;
     const built = buildAutoCutRequest(result, derived, stemsRef.current, { rounding: cutRounding, replaceExisting: cutReplace });
     if (!built.ok) {
-      setCutOutcome({ ok: false, message: built.message });
+      setCutOutcome({ ok: false, message: built.message, warnings: [] });
       return;
     }
     setCutBusy(true);
     setCutOutcome(null);
     try {
       const out = await onAutoCut(built.request);
-      setCutOutcome({ ok: out.ok, message: out.message });
+      setCutOutcome({ ok: out.ok, message: out.message, warnings: out.ok && out.warnings ? out.warnings : [] });
     } catch (e) {
-      setCutOutcome({ ok: false, message: `Auto-Cut fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}` });
+      setCutOutcome({ ok: false, message: `Auto-Cut fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}`, warnings: [] });
     } finally {
       setCutBusy(false);
     }
@@ -758,6 +758,13 @@ function BeatSlicerLabBody({
                 <p className={cutOutcome.ok ? "beat-lab-ok" : "beat-lab-warn"} data-testid="beat-lab-autocut-result" data-ok={cutOutcome.ok ? "1" : "0"}>
                   {cutOutcome.message}
                 </p>
+              ) : null}
+              {cutOutcome && cutOutcome.warnings.length > 0 ? (
+                <ul className="beat-lab-warn" data-testid="beat-lab-autocut-warnings">
+                  {cutOutcome.warnings.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
               ) : null}
             </div>
           </section>

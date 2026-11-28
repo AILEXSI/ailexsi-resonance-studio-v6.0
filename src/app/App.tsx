@@ -333,22 +333,35 @@ export function App() {
   const relinkClipIdsRef = useRef<string[] | null>(null);
 
   // Lab Auto-Cut: song to A1 + cut as one undo step. The module (planner included) loads on demand.
-  // The project is read once; if it changed while the song was read, the result is discarded.
+  // The session is read once. When the project (or its history) changed while the song was read, the result is
+  // discarded and its side effects (blob in the store, object URL) are undone. Otherwise the result is applied onto the
+  // CURRENT session, so view state changed meanwhile (selection and so on) is kept.
   const runLabAutoCut = useCallback(async (request: AutoCutRequest): Promise<AutoCutHostOutcome> => {
     const before = sessionRef.current;
-    const { applySongAndAutoCut } = await import("./autoCutSong");
-    const out = await applySongAndAutoCut(before, request);
+    let out: Awaited<ReturnType<typeof import("./autoCutSong").applySongAndAutoCut>>;
+    let merge: typeof import("./autoCutSong").mergeAutoCutResult;
+    try {
+      const mod = await import("./autoCutSong");
+      merge = mod.mergeAutoCutResult;
+      out = await mod.applySongAndAutoCut(before, request);
+    } catch {
+      const message = "Auto-Cut ist fehlgeschlagen. Das Projekt wurde nicht veraendert.";
+      setSession((s) => ({ ...s, status: "Auto-Cut nicht angewendet", error: message }));
+      return { ok: false, message };
+    }
     if (!out.ok) {
       setSession((s) => ({ ...s, status: "Auto-Cut nicht angewendet", error: out.message }));
       return { ok: false, message: out.message };
     }
-    if (sessionRef.current.project !== before.project) {
+    const merged = merge(sessionRef.current, before, out.session);
+    if (!merged) {
+      await out.cleanup();
       const message = "Das Projekt wurde waehrend des Auto-Cut geaendert. Nichts wurde angewendet, bitte noch einmal starten.";
       setSession((s) => ({ ...s, status: "Auto-Cut nicht angewendet", error: message }));
       return { ok: false, message };
     }
-    setSession(out.session);
-    return { ok: true, message: out.message };
+    setSession((s) => merge(s, before, out.session) ?? s);
+    return { ok: true, message: out.message, warnings: out.warnings };
   }, []);
 
   const finishRelink = useCallback(async (file: File) => {
