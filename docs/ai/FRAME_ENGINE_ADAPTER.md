@@ -30,6 +30,11 @@ gegen die echten Exporter und Frame Engine Funktionen.
 
 Eingabe: ein `StemBeatSlicerResult` mit Status OK. Optionen: `outputFps` (Pflicht) und
 `timelineOffsetSec` (Clip Start auf der Timeline, Standard 0, wird auf ein Audio Sample quantisiert).
+`outputFps` und die Profil fps muessen in (0, 240] liegen (`MAX_ADAPTER_FPS`). 240 reicht fuer alle
+dokumentierten Profile (Wan 16, LTX 24/25, generisch 24, Exporter 24/25/30) und fuer 30000/1001.
+Mehr als `MAX_ADAPTER_SCENES` (10000) Szenen ergibt `INVALID_INPUT`, bevor ein Plan gebaut wird.
+`frameRequestsForScene` prueft `outputFps` genauso und gibt bei ungueltigem Wert `{ ok: false, error }`
+zurueck, nie ein unsinniges Array.
 
 | Ausgabe | Bedeutung |
 | --- | --- |
@@ -77,3 +82,9 @@ der Regel "letztes Frame mit pts <= t"; es wird nicht interpoliert.
 3. Nicht ganzzahlige fps (zum Beispiel 30000/1001) laufen ueber einen Float Pfad mit 1e-9 Toleranz.
    Der Exporter normalisiert ohnehin auf 24, 25 oder 30.
 4. Nicht Teil: Clips anlegen oder importieren, Rust/Tauri, ComfyUI, Persistenz.
+
+## Tests: echter Drum Stem
+
+Der Realtest in `tests/ai-video/frame-engine-adapter.test.ts` liest die WAV aus der Umgebungsvariable
+`SBS_DRUMS_WAV`, sonst `/tmp/sbs/martin-drums.wav`. Fehlt die Datei, wird die Suite sauber
+uebersprungen (nicht rot, kein stilles Gruen). Die Audiodatei wird nicht committet.

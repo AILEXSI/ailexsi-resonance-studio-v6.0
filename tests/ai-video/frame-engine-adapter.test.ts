@@ -8,11 +8,16 @@ import {
   firstFrameAtOrAfter,
   frameRequestsForScene,
   isValidProfileFrameCount,
+  MAX_ADAPTER_FPS,
+  MAX_ADAPTER_SCENES,
   modelFrameIndexAt,
   validateSceneTimeline,
   type FrameEngineAdapterOutcome,
   type FrameEnginePlan,
+  type FrameRequestsOutcome,
 } from "../../src/ai-video/frameEngineAdapter";
+import { videoClipAt } from "../../src/core/exporter/job";
+import type { ExportJob } from "../../src/core/exporter/types";
 import {
   analyzeStemSamples,
   frameCountFor,
@@ -98,6 +103,47 @@ function makeResult(n: number, profile: VideoModelProfile, seed = 7, start = 0.2
 function okPlan(out: FrameEngineAdapterOutcome): FrameEnginePlan {
   if (!out.ok) throw new Error(`${out.error.code}: ${out.error.message}`);
   return out.plan;
+}
+
+function okRequests(out: FrameRequestsOutcome) {
+  if (!out.ok) throw new Error(`${out.error.code}: ${out.error.message}`);
+  return out.requests;
+}
+
+/** Minimal one-track job so the test can call the real videoClipAt without editing the exporter. */
+function jobFromPlan(plan: FrameEnginePlan, fps: number): ExportJob {
+  const clips = plan.scenes.map((s) => ({
+    id: `s${s.sceneIndex}`,
+    trackId: "V1" as const,
+    kind: "video" as const,
+    startMs: s.clipWindowMs.startMs,
+    endMs: s.clipWindowMs.startMs + s.clipWindowMs.durationMs,
+    sourceUrl: "blob:adapter-test",
+    sourceInMs: s.clipWindowMs.sourceInMs,
+    sourceOutMs: s.clipWindowMs.sourceOutMs,
+    gain: 1,
+    fadeInMs: 0,
+    fadeOutMs: 0,
+    rate: 1,
+    missing: false,
+    label: `s${s.sceneIndex}`,
+  }));
+  const endMs = clips.length ? clips[clips.length - 1]!.endMs : 0;
+  return {
+    id: "adapter-test",
+    projectId: "adapter-test",
+    projectName: "adapter-test",
+    startMs: 0,
+    endMs,
+    durationMs: endMs,
+    width: 16,
+    height: 16,
+    fps,
+    fileName: "adapter-test.mp4",
+    tracks: [{ id: "V1", kind: "video", pan: 0, clips }],
+    visualizer: { enabled: false, muted: true, sceneId: "spectrum-bars" },
+    frontVideoTrackId: "V1",
+  };
 }
 
 /** Brute force oracle: the scene owning frame f is the one with start <= f / fps < end (exact rational test). */
@@ -261,7 +307,7 @@ describe("frameEngineAdapter: Frame Engine API compatibility", () => {
     it(`model frame indexes at ${fps} fps for ${profile.id} equal the engine's sampleIndexAtTime / planSampleIndexes`, () => {
       const plan = okPlan(adaptScenesToFrameEngine(makeResult(30, profile, 5), { outputFps: fps }));
       for (const s of plan.scenes) {
-        const req = frameRequestsForScene(s, fps);
+        const req = okRequests(frameRequestsForScene(s, fps));
         expect(req.timelineFrames).toHaveLength(s.timelineFrameCount);
         const movie = modelMovie(s.model.frameCount, profile.fps);
         const engine = planSampleIndexes(movie, req.sourceTimesSec);
@@ -289,13 +335,19 @@ describe("frameEngineAdapter: Frame Engine API compatibility", () => {
       aligned.duration = 20;
       for (const res of [r, aligned]) {
         const plan = okPlan(adaptScenesToFrameEngine(res, { outputFps: fps, timelineOffsetSec: 0.5 }));
+        const job = jobFromPlan(plan, fps);
         for (const s of plan.scenes) {
           const w = s.clipWindowMs;
           const clip = { startMs: w.startMs, endMs: w.startMs + w.durationMs, sourceInMs: w.sourceInMs, sourceOutMs: w.sourceOutMs, rate: 1 } as ExportClip;
-          const req = frameRequestsForScene(s, fps);
+          const req = okRequests(frameRequestsForScene(s, fps));
           for (let f = s.start.frame - 1; f <= s.end.frame; f++) {
-            const timeMs = (f / fps) * 1000; // webcodecs.ts frame time
-            const owned = timeMs >= clip.startMs && timeMs < clip.endMs; // job.ts rule
+            // No exported timeMs helper exists in the exporter (webcodecs.ts inlines
+            // `(i / fps) * 1000` at every call site). The formula is kept here so
+            // the real videoClipAt can be called at the same instants. Exporter
+            // and frame-engine files are not edited.
+            const timeMs = (f / fps) * 1000;
+            const hit = videoClipAt(job, timeMs);
+            const owned = hit?.id === `s${s.sceneIndex}`;
             expect(owned).toBe(f >= s.start.frame && f < s.end.frame);
           }
           for (let k = 0; k < req.timelineFrames.length; k++) {
@@ -379,9 +431,11 @@ describe("frameEngineAdapter: validation (fail closed, typed)", () => {
     expect(code(adaptScenesToFrameEngine(base(), null as unknown as { outputFps: number }))).toBe("INVALID_INPUT");
     expect(code(adaptScenesToFrameEngine({ ...base(), status: "SCENE_PLAN_INFEASIBLE" }, { outputFps: 24 }))).toBe("RESULT_NOT_OK");
     expect(code(adaptScenesToFrameEngine({ ...base(), scenes: [] }, { outputFps: 24 }))).toBe("NO_SCENES");
-    for (const fps of [0, -24, NaN, Infinity, 1001]) {
+    for (const fps of [0, -24, NaN, Infinity, 1001, MAX_ADAPTER_FPS + 1]) {
       expect(code(adaptScenesToFrameEngine(base(), { outputFps: fps }))).toBe("INVALID_FPS");
     }
+    expect(code(adaptScenesToFrameEngine(base(), { outputFps: MAX_ADAPTER_FPS }))).toBe("OK");
+    expect(MAX_ADAPTER_FPS).toBe(240);
     for (const off of [-1, NaN, Infinity, 1e9]) {
       expect(code(adaptScenesToFrameEngine(base(), { outputFps: 24, timelineOffsetSec: off }))).toBe("INVALID_OFFSET");
     }
@@ -394,6 +448,41 @@ describe("frameEngineAdapter: validation (fail closed, typed)", () => {
   it("a scene shorter than one output frame fails closed", () => {
     const r = makeResult(3, GEN);
     expect(code(adaptScenesToFrameEngine(r, { outputFps: 0.1 }))).toBe("SCENE_BELOW_ONE_FRAME");
+  });
+
+  it("more than MAX_ADAPTER_SCENES is INVALID_INPUT, the cap itself is accepted by validateSceneTimeline", () => {
+    // Tiny maxFrames so validFrameCounts stays small (generic-24 has maxFrames 100000).
+    const compact: VideoModelProfile = { id: "compact", label: "c", fps: 24, frameStep: 1, frameOffset: 0, minFrames: 1, maxFrames: 24, assumption: "" };
+    const many = (n: number) => {
+      const r = makeResult(2, compact);
+      const scenes = [];
+      for (let i = 0; i < n; i++) scenes.push(sceneFrom(i, i * 0.05, (i + 1) * 0.05, compact));
+      r.scenes = scenes;
+      r.duration = n * 0.05 + 1;
+      r.profile = compact;
+      return r;
+    };
+    const over = many(MAX_ADAPTER_SCENES + 1);
+    expect(code(adaptScenesToFrameEngine(over, { outputFps: 24 }))).toBe("INVALID_INPUT");
+    const cap = many(MAX_ADAPTER_SCENES);
+    expect(validateSceneTimeline({ scenes: cap.scenes, sampleRate: SR, duration: cap.duration, profile: compact })).toBeNull();
+    expect(MAX_ADAPTER_SCENES).toBe(10_000);
+  });
+
+  it("frameRequestsForScene rejects invalid fps with a typed error and does not invent frames", () => {
+    const plan = okPlan(adaptScenesToFrameEngine(makeResult(4, WAN), { outputFps: 24 }));
+    const scene = plan.scenes[0]!;
+    for (const fps of [0, -24, NaN, Infinity, MAX_ADAPTER_FPS + 1]) {
+      const out = frameRequestsForScene(scene, fps);
+      expect(out.ok).toBe(false);
+      if (!out.ok) {
+        expect(out.error.code).toBe("INVALID_FPS");
+        expect(out.error.sceneIndex).toBe(scene.sceneIndex);
+      }
+    }
+    const ok = frameRequestsForScene(scene, 24);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.requests.timelineFrames).toHaveLength(scene.timelineFrameCount);
   });
 
   it("validateSceneTimeline returns null for a valid slicer timeline and does not mutate input", () => {
@@ -444,11 +533,17 @@ describe("frameEngineAdapter: determinism and end to end", () => {
 });
 
 // Node builtin fs without @types/node (tsconfig has only vite/client types). Absent outside Node.
+type MiniProc = {
+  env?: Record<string, string | undefined>;
+  getBuiltinModule?: (id: string) => unknown;
+};
 type MiniFs = { existsSync(p: string): boolean; readFileSync(p: string): Uint8Array };
-const nodeFs = (
-  globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }
-).process?.getBuiltinModule?.("node:fs") as MiniFs | undefined;
-const REAL_WAV = "/tmp/sbs/martin-drums.wav";
+const nodeProc = (globalThis as { process?: MiniProc }).process;
+const nodeFs = nodeProc?.getBuiltinModule?.("node:fs") as MiniFs | undefined;
+// Override the local stem path with SBS_DRUMS_WAV. Default stays /tmp/sbs/martin-drums.wav.
+// Missing file: describe.skipIf, the suite is skipped cleanly (not a red, not a silent green).
+const envWav = nodeProc?.env?.SBS_DRUMS_WAV;
+const REAL_WAV = envWav && envWav.length > 0 ? envWav : "/tmp/sbs/martin-drums.wav";
 const realAvailable = !!nodeFs && nodeFs.existsSync(REAL_WAV);
 const readFileSync = (p: string): Uint8Array => nodeFs!.readFileSync(p);
 describe.skipIf(!realAvailable)("frameEngineAdapter: real drum stem (local only, not committed)", () => {
