@@ -32,7 +32,7 @@ import { clipEndMs, clipIsEnabled, clipIsLocked, sourceTimeAt, type Clip, type M
 import { livingLinkedMate } from "../core/link";
 import { persistAssetBlob } from "../core/persistence";
 import { placeAsset, pushHistory } from "../core/timeline";
-import { applyAutoCut, type Session } from "./session";
+import { applyAutoCutDetailed, type Session } from "./session";
 
 export type AutoCutRounding = "nearest" | "ceil";
 
@@ -373,13 +373,15 @@ export async function applySongAndAutoCut(
 
   // 5. apply the plan on the project with the song, then collapse to ONE history entry
   const working: Session = { ...session, project: workProject };
-  const applied = applyAutoCut(working, plan, { replaceExisting: request.replaceExisting, song: songOption });
-  if (applied.history === working.history) {
+  const detailed = applyAutoCutDetailed(working, plan, { replaceExisting: request.replaceExisting, song: songOption });
+  const applied = detailed.session;
+  if (applied.history === working.history || !detailed.summary) {
     await cleanup();
-    const code = (applied.error ?? "").split(":")[0] ?? "";
+    const code = detailed.error?.code ?? (applied.error ?? "").split(":")[0] ?? "";
     return fail(code || "AUTOCUT_ANWENDEN_FEHLER", APPLY_ERRORS[code] ?? `Anwenden nicht moeglich: ${applied.error ?? "unbekannt"}`);
   }
-  const warnings = warningLines(dry.summary.warnings);
+  // the warnings of the apply that really ran (passed through from the session), not of the dry run
+  const warnings = warningLines(detailed.summary.warnings);
   const report: AutoCutSongReport = {
     warnings,
     songImported: !alreadyOnA1 && !existing,

@@ -108,6 +108,24 @@ describe("typed apply warnings become German lines", () => {
     for (const l of lines) expect(l).not.toMatch(NO_DASH);
   });
 
+  it("the not verified warning has a German line", () => {
+    const lines = warningLines([{ code: "AUTOCUT_SONG_NOT_VERIFIED", count: 1, message: "" }]);
+    expect(lines).toEqual(["Der Schnittplan wurde nicht gegen den Song geprueft."]);
+    expect(lines[0]).not.toMatch(NO_DASH);
+  });
+
+  it("warnings come from the apply that really ran: earlier ac_ pieces outside are not counted, only distinct user clips", async () => {
+    const user = clip({ id: "mine", assetId: "v-a", trackId: "V1", startMs: 200_000, durationMs: 2000, sourceOutMs: 2000 });
+    const oldCut = clip({ id: "ac_old_1", assetId: "v-a", trackId: "V1", startMs: 300_000, durationMs: 1000, sourceOutMs: 1000 });
+    const r = await applySongAndAutoCut(base({ assets: VIDEOS, clips: [user, oldCut] }), request(), probeOk);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const line = r.warnings.find((l) => l.includes("stumm"));
+    expect(line).toBeDefined();
+    expect(line).toContain("1 eigene");
+    expect(r.warnings.some((l) => l.includes("nicht gegen den Song"))).toBe(false);
+  });
+
   it("an audible user clip on V1 outside the cut: the result lists the mute warning", async () => {
     const outside = clip({ id: "mine", assetId: "v-a", trackId: "V1", startMs: 200_000, durationMs: 2000, sourceOutMs: 2000 });
     const r = await applySongAndAutoCut(base({ assets: VIDEOS, clips: [outside] }), request(), probeOk);
