@@ -989,6 +989,21 @@ export function applyMarker(session: Session): Session {
   };
 }
 
+/**
+ * Adds several markers as ONE undoable step (single withHistory). Additive API used by the
+ * scene planner apply step. No schema change: markers are an existing project field.
+ */
+export function applyMarkerBatch(
+  session: Session,
+  markers: readonly { timeMs: number; label: string }[],
+  status: string,
+): Session {
+  if (markers.length === 0) return { ...session, error: "No markers to add" };
+  let next = session.project;
+  for (const m of markers) next = addMarker(next, m.timeMs, m.label);
+  return withHistory(session, next, status);
+}
+
 function selectedVisEvent(session: Session) {
   if (selectionOf(session).length > 0) return undefined;
   if (!session.selectedVisEventId) return undefined;
