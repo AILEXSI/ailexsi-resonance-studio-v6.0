@@ -66,6 +66,9 @@ Sortiert wird einmal, gesucht per Binaersuche (`lowerBound`, `upperBound`,
 Bei Wan begrenzt das Profil die Szenenlaenge auf 5.0625 s (Warnung
 `SCENE_MAX_CLAMPED_BY_PROFILE`). Eigene Profile koennen per Option uebergeben werden.
 
+Alle Wan und LTX Werte sind ANNAHMEN (oeffentliche Modell Defaults). ComfyUI ist noch nicht
+eingerichtet, deshalb wurden sie gegen keinen lokalen Build geprueft.
+
 ## Eingabegrenzen
 
 `sampleRate` muss zwischen 8000 und 384000 liegen (einschliesslich). Die
@@ -109,3 +112,66 @@ Weitere Warnungen: `BPM_LOW_CONFIDENCE` (unter 0.3),
    das Tempo stimmt.
 4. Abschnittserkennung (Intro, Build up, Breakdown, Drop, Outro) und Ollama
    sind spaetere Phasen. `sectionType` ist immer null.
+
+## BPM Abgleich gegen Projekt BPM 144
+
+Projekt BPM laut M.G.M.: 144. Gemessen: 145.076 (Drum Stem) und 145.356 (Full Mix),
+also etwa 0.75 Prozent bzw. 0.94 Prozent hoeher. Ursache zuerst per Messung gesucht,
+am Code wurde nichts geaendert (Analyse unveraendert, `STEM_BEAT_SLICER_VERSION` bleibt).
+
+Ergebnis: kein Bug und kein Schaetzer Bias gefunden. Das Audio selbst laeuft im Mittel
+bei etwa 145.1 BPM und driftet.
+
+### Buchhaltung (nachgewiesen)
+
+| Pruefpunkt | Befund |
+| --- | --- |
+| (a) Samplerate | WAV Header 48000 Hz, MP3 Quelle 48000 Hz, ffmpeg `mp3float -> pcm_f32le native`, kein Resample Filter. 18574728 Samples / 48000 = 386.9735 s (Stem), 18574080 / 48000 = 386.960 s (Mix). |
+| (b) Hop und Zeit | Hop 240 Samples = 0.005 s, genau 200 Frames pro Sekunde. Frame i ist bei i*hop zentriert. Frames * Hop / sr = 386.975 s (aufgerundet). Kein Off by one. |
+| (c) Lag Aufloesung | Ein Lag Schritt bei 144 BPM = 1.76 BPM (Lag 83.3 Frames). Der rohe ACF Kandidat 144.58 ist quantisiert, danach parabolische Verfeinerung und Grid Fit: 145.162 (Stem), 145.163 (Mix). |
+| (d) Beat Tracker | Gemeldete BPM = (Beats - 1) / Zeitspanne der getrackten Beats = 145.076 (Stem). Regression ueber alle Beats 145.29, Median der Beat Abstaende 144.58 (5 ms Quantisierung, nur Anzeige). Der Mittelwert ist hier die unverzerrte Wahl. |
+| (e) ffmpeg | Keine Zeitdehnung, Dauer identisch zur Quelle. |
+
+### Unabhaengige Messungen am Stem (librosa 1.0.1 in einem /tmp venv, nur Diagnose, nicht im Repo)
+
+* librosa `beat_track` Regression ueber Beat Zeiten: 145.14 BPM. (librosas eigener `tempo()` Wert 144.23 stammt aus seinem Log Normal Prior und der 512er Hop Quantisierung, nicht aus einer Messung des Kick Abstands.)
+* Kick Abstand (Tiefpass 120 Hz, 486 Kicks): Median 0.4120 s = 145.63 BPM, Mittel 145.12 BPM. 144.000 BPM waeren 0.4167 s.
+* Kick Phasen Kohaerenz ueber den ganzen Track: Maximum bei 145.14 BPM (R 0.68). Bei konstant 144.00 BPM ist die Kohaerenz je Drittel nur 0.16 bis 0.27, bei 144.88 BPM im ersten Drittel 0.94.
+* Lokales Tempo (Kick Kohaerenz je Abschnitt): 0 bis 120 s 144.88, 120 bis 250 s 145.26, 250 bis 387 s 145.28 BPM. Der Tracker meldet in den ersten 60 Beats (etwa 25 s) 144.04 BPM, in den lokalen 30 s Fenstern bis 60 s 143.94 und 144.04 BPM.
+* Beat Tracker gegen ein festes 144 BPM Raster (verankert an Beat 100): Abweichung 0 s bei Beat 100, -0.70 s bei Beat 400, -1.94 s bei 600, -2.85 s am Ende. Das Raster haette 928 Beats, der Track hat 936. Konstant 144 passt nicht ueber die ganze Laenge.
+* Die Tracker Beats liegen in jedem 60 s Fenster mit konstantem Versatz zu den unabhaengigen Kick Onsets (51 bis 55 ms), also kein Phasen Slip.
+
+Full Mix gleiche Befunde: librosa Regression 145.37, Kick Median 145.63, Kohaerenz Maximum 145.14, Tracker gegen 144 Raster -2.97 s am Ende. Die 0.28 BPM Differenz Mix zu Stem kommt vom Intro (Tracker Regression der ersten 60 Beats: Mix 146.39, Stem 144.04); der stabile Teil liegt bei beiden um 145.2.
+
+### Schaetzer Bias Test (synthetisch, 48 kHz, 387 s)
+
+| Signal | wahres Mittel | gemessen | Fehler |
+| --- | --- | --- | --- |
+| konstant 144.000, nur Kick | 144.000 | 144.001 | 0.001 BPM |
+| konstant 144.000, Kick plus 16tel Hats | 144.000 | 144.001 | 0.001 BPM |
+| konstant 145.160, Kick plus Hats | 145.160 | 145.160 | 0.000 BPM |
+| konstant 120.000, Kick plus Hats | 120.000 | 120.000 | 0.000 BPM |
+| Rampe 144 bis 146.4, Kick plus Hats | 145.198 | 145.199 | 0.002 BPM |
+
+Der Schaetzer ist auf exakten Signalen unverzerrt (Fehler unter 0.003 BPM). Der Test
+`is unbiased on an exact 144.000 BPM signal at 48 kHz` (Toleranz 0.05 BPM) sichert das ab.
+
+### Bewertung
+
+144 wird NICHT getroffen, und das ist nach aktueller Evidenz kein Fehler der Analyse:
+das Audio laeuft im Mittel bei etwa 145.1 BPM (Toleranz der Messung etwa plus minus 0.1 BPM)
+mit lokaler Drift zwischen etwa 144.0 (erste Minute) und etwa 146 BPM in der Mitte. Moegliche
+Erklaerung (nicht bewiesen): das Suno Audio haelt das Projekt Tempo nicht exakt. Es wurde bewusst
+kein Prior, kein Einrasten auf ganze BPM und kein Tuning auf 144 eingebaut. Die Beat Zeiten folgen
+den echten Kicks, deshalb stimmen Schnitte auf Beats und Takte mit dem Audio ueberein, nicht mit
+einem 144er Raster.
+
+Hinweis: Beat Zeiten liegen am Breitband Transienten (Spectral Flux). Ein unabhaengiger
+Tiefpass Detektor (Bass Koerper) liegt konstant etwa 54 ms spaeter. Welche Lage sich beim Schnitt
+besser anfuehlt, ist eine Hoerprobe fuer M.G.M.
+
+## Naechster Schritt (nicht gebaut)
+
+Beat Slicer Testseite bzw. Ansicht im Studio: Stem Import, Schnittmarken, Anzeige von Takt 1
+und Abspielen. M.G.M. testet die Schnitte erst dort. Das ist ein eigener Auftrag und nicht Teil
+von Phase 1.

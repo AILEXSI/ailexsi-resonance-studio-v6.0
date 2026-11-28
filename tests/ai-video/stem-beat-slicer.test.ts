@@ -205,6 +205,34 @@ describe("StemBeatSlicer: BPM estimation and beat grid", () => {
     expect(Math.abs((r.bpm as number) - 144)).toBeLessThan(0.5);
   });
 
+  it("is unbiased on an exact 144.000 BPM signal at 48 kHz (hop 5 ms), with and without 16th hats", () => {
+    // Guards the BPM bookkeeping (hop to seconds, lag quantisation, mean beat interval).
+    // Real stem measured 145.08 against project 144: the cause is the audio, not this estimator.
+    const sr = 48000;
+    for (const hats of [false, true]) {
+      const sig = kickTrain({ bpm: 144, duration: 90, sr, first: 0.13, accentAmp: 1, otherAmp: 0.7 });
+      if (hats) {
+        const period = 60 / 144;
+        let seed = 1;
+        for (const k of sig.kicks) {
+          for (let h = 1; h < 4; h++) {
+            const s0 = Math.round((k + (h * period) / 4) * sr);
+            for (let i = 0; i < Math.round(0.03 * sr) && s0 + i < sig.samples.length; i++) {
+              seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+              sig.samples[s0 + i] += 0.12 * (seed / 2147483648 - 1) * Math.exp(-i / (0.006 * sr));
+            }
+          }
+        }
+      }
+      const r = analyzeStemSamples(sig.samples, sr);
+      expect(r.status).toBe("OK");
+      expect(Math.abs((r.bpm as number) - 144)).toBeLessThan(0.05);
+      expect(r.localBpmRange).not.toBeNull();
+      expect(Math.abs((r.localBpmRange as { min: number }).min - 144)).toBeLessThan(0.3);
+      expect(Math.abs((r.localBpmRange as { max: number }).max - 144)).toBeLessThan(0.3);
+    }
+  });
+
   it("keeps the tempo with variable kick intensity", () => {
     const rnd = lcg(3);
     const sig = kickTrain({ bpm: 144, duration: 20, amp: () => 0.2 + 0.8 * rnd() });
@@ -463,6 +491,35 @@ describe("StemBeatSlicer: invalid, empty and short input", () => {
     expect(t.warnings).toContain("SCENE_PLAN_INFEASIBLE");
   });
 
+  it("Wan band edges: exactly 5.0625 s is one scene, just above is infeasible, exactly 6.0 s is two scenes", () => {
+    // 16 kHz makes 5.0625 s (81000 samples) and 6.0 s (96000 samples) exact sample counts.
+    const sr = 16000;
+    const at = (dur: number) =>
+      analyzeStemSamples(kickTrain({ bpm: 120, duration: dur, sr }).samples, sr, { modelProfile: "wan-2.1" });
+
+    const edgeLow = at(5.0625);
+    expect(edgeLow.duration).toBe(5.0625);
+    expect(edgeLow.status).toBe("OK");
+    expect(edgeLow.scenes.length).toBe(1);
+    expect(edgeLow.scenes[0].frameCount).toBe(81);
+    expect(edgeLow.scenes[0].frameResidual).toBeCloseTo(0, 9);
+
+    const justAbove = at(5.0625 + 1 / sr);
+    expect(justAbove.duration).toBeGreaterThan(5.0625);
+    expect(justAbove.status).toBe("SCENE_PLAN_INFEASIBLE");
+    expect(justAbove.scenes).toEqual([]);
+
+    const edgeHigh = at(6.0);
+    expect(edgeHigh.duration).toBe(6);
+    expect(edgeHigh.status).toBe("OK");
+    expect(edgeHigh.scenes.length).toBe(2);
+    for (const sc of edgeHigh.scenes) {
+      expect(sc.duration).toBeGreaterThanOrEqual(3 - 1e-9);
+      expect(sc.duration).toBeLessThanOrEqual(5.0625 + 1e-9);
+    }
+    expectScenesInsideAudio(edgeHigh);
+  });
+
   it("sampleRate outside 8000..384000 is INVALID_INPUT before analysis", () => {
     const samples = kickTrain({ bpm: 120, duration: 4 }).samples;
     for (const sr of [1, 7999, 384001, 4e9]) {
@@ -569,7 +626,8 @@ describe("StemBeatSlicer: determinism and wrappers", () => {
 });
 
 // ---------------------------------------------------------------------------
-// CLI WAV parser (no extra deps: parseWav is exported from the script)
+// WAV parser used by the CLI (no extra deps: parseWav is exported from the module
+// src/ai-video/stemBeatSlicer.ts and imported by scripts/analyze-stem-wav.mjs)
 // ---------------------------------------------------------------------------
 
 function writeAscii(view: DataView, offset: number, text: string): void {
