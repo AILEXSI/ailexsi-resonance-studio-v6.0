@@ -517,3 +517,97 @@ describe("stemSections: end to end with the real slicer", () => {
     expect(ap.result.scenes.every((x) => x.sectionType !== null)).toBe(true);
   });
 });
+
+describe("stemSections: finished song without stems (mix only, drums ?? mix)", () => {
+  const FIVE_PLUS_UNKNOWN: SectionLabel[] = ["intro", "buildup", "breakdown", "drop", "outro", "unknown"];
+
+  it("{ mix } alone is OK: stemsUsed [mix], MIX_ONLY, no DRUMS_ONLY / OTHERS_FROM_MIX_ONLY, five labels only", () => {
+    const song = makeSong(128);
+    const r = detectSections(song.result, { mix: song.mix });
+    checkCoverage(r);
+    expect(r.stemsUsed).toEqual(["mix"]);
+    expect(r.warnings).toContain("MIX_ONLY");
+    expect(r.warnings).toContain("NO_BASS_STEM");
+    expect(r.warnings).not.toContain("DRUMS_ONLY");
+    expect(r.warnings).not.toContain("OTHERS_FROM_MIX_ONLY");
+    expect(r.sections.length).toBeGreaterThanOrEqual(2);
+    for (const s of r.sections) expect(FIVE_PLUS_UNKNOWN).toContain(s.label);
+    expect(r.sections[0]!.label).toBe("intro");
+    expect(r.sections[r.sections.length - 1]!.label).toBe("outro");
+  });
+
+  it("{ mix } gives exactly the sections of the same audio passed as drums (documented default path)", () => {
+    const song = makeSong(144);
+    const a = detectSections(song.result, { mix: song.mix });
+    const b = detectSections(song.result, { drums: song.mix });
+    expect(JSON.stringify(a.sections)).toBe(JSON.stringify(b.sections));
+    expect(JSON.stringify(a.bars)).toBe(JSON.stringify(b.bars));
+    expect(a.barCount).toBe(b.barCount);
+  });
+
+  it("stems stay additive without drums: { mix, bass, other } is OK and lists all three", () => {
+    const song = makeSong(128);
+    const r = detectSections(song.result, { mix: song.mix, bass: song.bass, other: song.other });
+    checkCoverage(r);
+    expect(r.stemsUsed).toEqual(["mix", "bass", "other"]);
+    expect(r.warnings).toContain("MIX_ONLY");
+    expect(r.warnings).not.toContain("NO_BASS_STEM");
+  });
+
+  it("drums preferred: with { drums, mix } the drums drive the slot and the old warnings stay", () => {
+    const song = makeSong(128);
+    const r = detectSections(song.result, { drums: song.drums, mix: song.mix });
+    expect(r.stemsUsed).toEqual(["drums", "mix"]);
+    expect(r.warnings).not.toContain("MIX_ONLY");
+    expect(r.warnings).toContain("OTHERS_FROM_MIX_ONLY");
+  });
+
+  it("drums only keeps its behaviour (DRUMS_ONLY, stemsUsed [drums])", () => {
+    const song = makeSong(128);
+    const r = detectSections(song.result, { drums: song.drums });
+    expect(r.stemsUsed).toEqual(["drums"]);
+    expect(r.warnings).toContain("DRUMS_ONLY");
+    expect(r.warnings).not.toContain("MIX_ONLY");
+  });
+
+  it("fails closed: no drums and no mix, invalid mix, invalid drums with a valid mix (no silent fallback)", () => {
+    const song = makeSong(128);
+    const none = detectSections(song.result, { bass: song.bass } as unknown as { drums: StemAudio });
+    expect(none.status).toBe("INVALID_INPUT");
+    expect(none.error).toContain("mix");
+    expect(detectSections(song.result, {} as unknown as { drums: StemAudio }).status).toBe("INVALID_INPUT");
+    expect(detectSections(song.result, { drums: undefined, mix: undefined }).status).toBe("INVALID_INPUT");
+    expect(detectSections(song.result, { mix: { samples: new Float32Array(10), sampleRate: 4000 } }).status).toBe("INVALID_INPUT");
+    expect(detectSections(song.result, { mix: { samples: new Float32Array(0), sampleRate: SR } }).status).toBe("INVALID_INPUT");
+    const bad = detectSections(song.result, { drums: { samples: new Float32Array(0), sampleRate: SR }, mix: song.mix });
+    expect(bad.status).toBe("INVALID_INPUT");
+    expect(bad.stemsUsed).toEqual([]);
+    const nan = song.mix.samples.slice();
+    nan[100] = NaN;
+    const nanR = detectSections(song.result, { mix: { samples: nan, sampleRate: SR } });
+    expect(nanR.status).toBe("INVALID_INPUT");
+    expect(nanR.error).toContain("mix");
+    const short = detectSections(song.result, { mix: { samples: new Float32Array(SR), sampleRate: SR } });
+    expect(short.status).toBe("INVALID_INPUT");
+    expect(short.error).toContain("mix stem length");
+  });
+
+  it("does not mutate the mix input", { timeout: 60_000 }, () => {
+    const song = makeSong(128);
+    const copy = song.mix.samples.slice();
+    detectSections(song.result, { mix: song.mix, bass: song.bass });
+    let same = song.mix.samples.length === copy.length;
+    for (let i = 0; same && i < copy.length; i++) if (song.mix.samples[i] !== copy[i]) same = false;
+    expect(same).toBe(true);
+  });
+
+  it("mix only works end to end with the real slicer (BPM, downbeats, sections, scenes link)", () => {
+    const song = makeSong(128, [["drop", 8], ["buildup", 8], ["drop", 16], ["outro", 8]]);
+    const r = analyzeStemSamples(song.mix.samples, SR, { modelProfile: "generic-24" });
+    expect(r.status).toBe("OK");
+    const s = detectSections(r, { mix: song.mix });
+    checkCoverage(s);
+    expect(s.stemsUsed).toEqual(["mix"]);
+    expect(applySectionsToScenes(r, s.sections).result.scenes.every((x) => x.sectionType !== null)).toBe(true);
+  });
+});

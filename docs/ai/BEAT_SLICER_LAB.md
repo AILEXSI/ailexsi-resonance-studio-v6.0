@@ -17,13 +17,15 @@ verworfen.
 
 ## Ablauf
 
-1. **Stems importieren**: Browser `<input type=file>` (mehrere Dateien). Dekodiert wird im Webview
+1. **Song oder Stems importieren**: Browser `<input type=file>` (mehrere Dateien). Dekodiert wird im Webview
    mit `OfflineAudioContext(2, 1, 48000).decodeAudioData`, also immer auf 48 kHz, unabhaengig von der
    Ausgabegeraet Rate. Keine Tauri oder Rust Befehle, keine Clip Verwaltung, keine Dateien auf Disk.
-2. **Rolle**: pro Stem Drums, Bass, Gesang, Musik oder Sonstiges. Vorschlag aus dem Dateinamen
-   (drum, kick, perc, schlagzeug, beat ergibt Drums). Genau ein Stem muss Drums sein, sonst ist
-   **Analysieren** gesperrt und die Seite meldet "Drums Stem fehlt" bzw. "Mehrere Stems sind als
-   Drums markiert".
+2. **Rolle**: pro Datei Song (Mix), Drums, Bass, Gesang, Musik oder Sonstiges. Vorschlag aus dem
+   Dateinamen (drum, kick, schlagzeug sowie perc und beat als ganze Woerter ergeben Drums, ein Titel
+   wie PERCEPTION bleibt ein Song). Ein Name ohne Stem Stichwort ist ein **Song (Mix)**. Eine weitere
+   solche Datei wird Sonstiges. Quelle der Analyse: genau ein Drums Stem, sonst genau ein Song.
+   Ohne beides ist **Analysieren** gesperrt ("Kein Song und kein Drums Stem"), bei mehreren Drums
+   oder mehreren Songs ebenfalls.
 3. **Profil**: Wan 2.1 (16 fps, 4n+1), LTX-Video (24 fps bzw. 25 fps, 8n+1), Generisch 24 fps.
    Wan und LTX sind mit **(Annahme)** beschriftet, weil ComfyUI lokal nicht eingerichtet ist und die
    Frame Regeln nicht gegen echte Builds geprueft sind. Ein Profilwechsel fuehrt die Analyse fuer
@@ -146,3 +148,25 @@ Human UI Test durch M.G.M. im EXE Build (Import der echten Stems, Hoeren der Kli
 der Marker, Verhalten waehrend der Analyse). Das MP3 Dekodieren im Webview kann sich minimal von
 ffmpeg unterscheiden; die Hash Gleichheit oben gilt fuer das ffmpeg WAV.
 Der Projekt BPM Wert 144 bleibt wie in PR #26 dokumentiert (Audio misst im Mittel etwa 145.1).
+
+## Fertiger Song ohne Stems (Standardweg)
+
+Ein fertiger Song als MP3 oder WAV reicht. Stems sind nur ein optionales Extra fuer mehr Genauigkeit.
+
+- **Quelle**: Drums Stem, wenn genau einer geladen ist (bevorzugt, genauerer Raster), sonst der Song.
+  Ein Drums Stem, der noch dekodiert oder fehlgeschlagen ist, sperrt die Analyse (kein stilles
+  Ausweichen auf den Song). Die Quelle steht in den Werten ("Quelle: ...").
+- **Dekodieren** bleibt im Hauptthread (`decodeAudioData`), die Slicer Analyse im Worker. Grenzen
+  unveraendert: komprimiert hoechstens 48 MB, WAV hoechstens 256 MB, hoechstens 20 Minuten, 1,5 GB
+  fuer alle dekodierten Dateien. Ein MP3 mit 6:27 Laenge (rund 9 MB) liegt weit darunter.
+- **Nach der Analyse** laufen im Hauptthread `detectSections` und `adaptScenesToFrameEngine`
+  (24 fps). Angezeigt werden Abschnitte (Label, Start, Ende, Takte, Konfidenz), Warnungen und die
+  Szenenzahl des Frame Engine Plans. Es wird nur das Audio der Quelle uebergeben (rund 0,5 s fuer
+  6:27). Weitere Stems fliessen wegen der Onset Analyse (mehrere Sekunden je Stem) noch nicht in die
+  Abschnitte ein, sie bleiben Wiedergabe Zusatz.
+- Fuenf Labels (intro, buildup, breakdown, drop, outro) plus unknown, unveraendert. Der Planner
+  (PR #30) bleibt aus (Flag) und ist nicht eingebunden.
+- **Echter Test lokal**: `SBS_MIX_WAV` auf eine WAV des Songs setzen (Standard
+  `/tmp/sbs/full-mix.wav`), z. B. mit `ffmpeg -i song.mp3 -ac 2 -ar 48000 /tmp/sbs/full-mix.wav`.
+  `tests/ai-video/full-mix-pipeline.test.ts` ueberspringt sich sauber ohne Datei. Optional vergleicht
+  er mit `SBS_DRUMS_WAV`. Audio wird nie eingecheckt.

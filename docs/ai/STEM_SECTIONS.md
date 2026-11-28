@@ -6,10 +6,15 @@ Persistenz. Reine Funktionen: Eingaben werden nie veraendert, Ergebnisse sind ne
 
 ## API
 
-1. `detectSections(result, { drums, bass?, other?, vocals?, mix? }, options?)`: `result` ist ein
-   StemBeatSlicer Ergebnis mit Status OK (vom Drums Stem). Jeder Stem ist `{ samples: Float32Array (mono), sampleRate }`
+1. `detectSections(result, { drums?, bass?, other?, vocals?, mix? }, options?)`: `result` ist ein
+   StemBeatSlicer Ergebnis mit Status OK. Jeder Stem ist `{ samples: Float32Array (mono), sampleRate }`
    mit denselben Grenzen wie der Slicer (8000 bis 384000 Hz, hoechstens 1200 s) und hoechstens
-   `maxLengthDiffSec` (Standard 1 s) Laengenunterschied zur Analyse. Drums ist Pflicht.
+   `maxLengthDiffSec` (Standard 1 s) Laengenunterschied zur Analyse. **Quelle ist `drums ?? mix`**:
+   Ist ein Drums Stem da, treibt er die Erkennung (bevorzugt, genauer). Ohne Drums genuegt der
+   fertige Song als `mix`. Dann steht `stemsUsed: ["mix"]`, die Warnung `MIX_ONLY` ersetzt
+   `DRUMS_ONLY` bzw. `OTHERS_FROM_MIX_ONLY`, und die Tabelle ist identisch zu demselben Audio im
+   Drums Slot. Bass, Other und Vocals bleiben in beiden Faellen optionale Zusatzstems. Ohne Drums und
+   ohne Mix ist das Ergebnis `INVALID_INPUT`. Ein ungueltiger Drums Stem faellt nie still auf den Mix zurueck.
 2. `applySectionsToScenes(result, sections)`: neue Szenen mit `sectionType` (Label) und `sectionIndex`,
    dazu `links` und `crossingCount`. Die Szene gehoert zu dem Abschnitt, in dem sie beginnt.
    `crossesBoundary` ist wahr, wenn sie nach dem Abschnittsende endet.
