@@ -113,6 +113,16 @@ describe("labModel: role keywords are whole words (separators: _ - . digits and 
     ["upbeat.mp3", "mix"],
     ["beatbox.wav", "mix"],
     ["The Voice.mp3", "vocals"],
+    // H3: Unicode letters are part of the word, not separators.
+    ["Äbeat.mp3", "mix"],
+    ["beatÜ.mp3", "mix"],
+    ["Überbeat.mp3", "mix"],
+    ["Gesang.wav", "vocals"],
+    ["Gesang", "vocals"],
+    ["Kick_01.wav", "drums"],
+    // N1 (by design): no separator between Song and Drums.
+    ["SongDrums.wav", "mix"],
+    ["Song_Drums.wav", "drums"],
   ];
   it.each(cases)("%s -> %s", (name, role) => {
     expect(guessStemRole(name)).toBe(role);

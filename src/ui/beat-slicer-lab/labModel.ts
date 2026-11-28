@@ -197,22 +197,26 @@ export interface LabStem {
 }
 
 /**
- * Role words are matched as whole words only. Letters form a word; `_`, `-`, `.`,
+ * Role words are matched as whole words only. Any Unicode letter (`\p{L}`) forms
+ * a word, so `Äbeat` or `beatÜ` is one word and not "beat". `_`, `-`, `.`,
  * digits and any other non-letter (spaces, parentheses) are separators. So
  * `perc_loop`, `Beat-01`, `kick_02`, `vocals.wav` and `Percussion` still match,
  * but `PERCEPTION`, `Kickstarter`, `Mother`, `Melody` and `heartbeat` do not.
+ * `SongDrums.wav` stays a song: there is no separator between the two words
+ * (by design; use `Song_Drums` or `Song (Drums)` for a drums stem).
  *
  * A title that contains a role word as its own word is classified as that stem
  * (`Beat It` -> drums, `Voice of Reason` -> vocals). The role can be changed
  * in the lab dropdown. A name that matches no stem keyword is a finished song
  * (role "mix", the default source).
  */
-const ROLE_SEP = "[^a-z]";
+const ROLE_SEP = String.raw`[^\p{L}]`;
 
 export function hasRoleWord(fileName: string, words: readonly string[]): boolean {
   const parts = words.map((w) => w.toLowerCase()).filter((w) => w.length > 0 && /^[a-z]+$/.test(w));
   if (parts.length === 0) return false;
-  return new RegExp(`(^|${ROLE_SEP})(${parts.join("|")})(${ROLE_SEP}|$)`).test(fileName.toLowerCase());
+  // `u`: Unicode property escapes. `i`: case-insensitive (word lists stay ASCII).
+  return new RegExp(`(^|${ROLE_SEP})(${parts.join("|")})(${ROLE_SEP}|$)`, "ui").test(fileName);
 }
 
 const DRUMS_ROLE_WORDS = ["drums", "drum", "kick", "schlagzeug", "percussion", "perc", "beats", "beat"] as const;

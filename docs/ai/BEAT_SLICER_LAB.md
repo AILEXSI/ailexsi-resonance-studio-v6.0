@@ -21,11 +21,14 @@ verworfen.
    mit `OfflineAudioContext(2, 1, 48000).decodeAudioData`, also immer auf 48 kHz, unabhaengig von der
    Ausgabegeraet Rate. Keine Tauri oder Rust Befehle, keine Clip Verwaltung, keine Dateien auf Disk.
 2. **Rolle**: pro Datei Song (Mix), Drums, Bass, Gesang, Musik oder Sonstiges. Vorschlag aus dem
-   Dateinamen, nur als ganze Woerter. Trennzeichen sind `_`, `-`, `.`, Ziffern und alle anderen
-   Nichtbuchstaben (Leerzeichen, Klammern). Damit bleiben `perc_loop`, `Beat-01`, `kick_02`,
-   `vocals.wav` und `Percussion` Stems, Titel wie PERCEPTION, Kickstarter, Mother, Another Day
-   und Melody aber ein Song. Enthaelt der Titel ein Rollenwort als eigenes Wort, gilt diese Rolle:
-   **Beat It** wird Drums (gleiche Regel wie Beat-01), **Voice of Reason** wird Gesang. Die Rolle
+   Dateinamen, nur als ganze Woerter. Ein Wort besteht aus Unicode Buchstaben; Trennzeichen sind
+   `_`, `-`, `.`, Ziffern und alle anderen Nichtbuchstaben (Leerzeichen, Klammern). Damit bleiben
+   `perc_loop`, `Beat-01`, `kick_02`, `vocals.wav` und `Percussion` Stems, Titel wie PERCEPTION,
+   Kickstarter, Mother, Another Day, Melody, `Äbeat`, `beatÜ` und `Überbeat` aber ein Song.
+   `SongDrums.wav` bleibt ein Song, weil zwischen Song und Drums kein Trennzeichen steht (Absicht;
+   fuer einen Drums Stem `Song_Drums` oder `Song (Drums)` verwenden). Enthaelt der Titel ein
+   Rollenwort als eigenes Wort, gilt diese Rolle: **Beat It** wird Drums (gleiche Regel wie
+   Beat-01), **Voice of Reason** und **Gesang** werden Gesang, **Kick_01** wird Drums. Die Rolle
    laesst sich im Dropdown aendern. Ein Name ohne Stem Stichwort ist ein **Song (Mix)**. Eine weitere
    solche Datei wird Sonstiges. Quelle der Analyse: genau ein Drums Stem, sonst genau ein Song.
    Ohne beides ist **Analysieren** gesperrt ("Kein Song und kein Drums Stem"), bei mehreren Drums
