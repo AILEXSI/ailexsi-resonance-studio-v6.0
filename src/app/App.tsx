@@ -125,6 +125,7 @@ import {
 } from "./screens";
 import { relinkSelectionForAsset, relinkSelectionOf } from "../core/relink";
 import { Cutter } from "../ui/cutter/Cutter";
+import { LabErrorBoundary } from "../ui/beat-slicer-lab/LabErrorBoundary";
 import {
   ARRANGE_MIN_PX,
   H_SPLITTER_PX,
@@ -168,7 +169,8 @@ import {
   type LaneHeights,
 } from "../core/layout-prefs";
 
-const BeatSlicerLab = lazy(() => import("../ui/beat-slicer-lab/BeatSlicerLab"));
+const loadBeatSlicerLab = () => import("../ui/beat-slicer-lab/BeatSlicerLab");
+const makeBeatSlicerLab = () => lazy(loadBeatSlicerLab);
 
 export function App() {
   const [session, setSession] = useState<Session>(() => createSession());
@@ -193,6 +195,8 @@ export function App() {
   const shortcutsOpenRef = useRef(false);
   shortcutsOpenRef.current = shortcutsOpen;
   const [beatLabOpen, setBeatLabOpen] = useState(false);
+  // React.lazy merkt sich einen fehlgeschlagenen Import dauerhaft; nach einem Ladefehler wird neu erzeugt.
+  const [BeatSlicerLab, setBeatSlicerLab] = useState(makeBeatSlicerLab);
   const beatLabOpenRef = useRef(false);
   beatLabOpenRef.current = beatLabOpen;
   const layoutStore = browserLayoutStorage();
@@ -1870,9 +1874,16 @@ export function App() {
 
       <ShortcutsOverlay open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       {beatLabOpen ? (
-        <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
-          <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} />
-        </Suspense>
+        <LabErrorBoundary
+          onClose={() => {
+            setBeatLabOpen(false);
+            setBeatSlicerLab(makeBeatSlicerLab);
+          }}
+        >
+          <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
+            <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} />
+          </Suspense>
+        </LabErrorBoundary>
       ) : null}
 
       <footer className="status" data-testid="status">

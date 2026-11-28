@@ -101,6 +101,10 @@ Messung im echten Browser bzw. der EXE ist ein Human Test.
 - R3: Stems, die vor dem Dekodieren aus der Liste entfernt wurden, werden nicht mehr dekodiert. Wird ein Stem waehrend des Dekodierens entfernt, wird der Puffer sofort verworfen. Die Quelle der Wahrheit ist `stemsRef`, das synchron ueber `commitStems` aktualisiert wird.
 - Bekannt, nicht geaendert: Escape schliesst das Labor auch aus Eingabefeldern darin (es gibt dort keine inneren Dialoge).
 
+## Ladefehler (Error Boundary)
+
+Schlaegt das Laden des Labor Chunks oder des Worker Chunks fehl (Netz, Cache, Update), faengt `LabErrorBoundary` (`LabErrorBoundary.tsx`, klein und statisch importiert) den Fehler ab. Es erscheint "Das Labor konnte nicht geladen werden. Bitte Verbindung pruefen und das Labor erneut oeffnen." mit einem Schliessen Knopf, die App stuerzt nicht ab. Die Stile sind inline, weil das Labor CSS im Labor Chunk liegt. `React.lazy` merkt sich einen fehlgeschlagenen Import dauerhaft, darum wird die lazy Komponente beim Schliessen des Fehlers neu erzeugt und ein erneutes Oeffnen laedt den Chunk wirklich neu. Test: `tests/ui/beat-slicer-lab-boundary.test.tsx`.
+
 ## Dateien
 
 | Datei | Inhalt |
