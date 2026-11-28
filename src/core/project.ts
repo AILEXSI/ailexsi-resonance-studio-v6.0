@@ -206,7 +206,7 @@ function sanitizeTracks(raw: unknown): Track[] {
   return [...core, ...extraTracks];
 }
 
-function sanitizeVisualizerEvent(raw: unknown): VisualizerEvent | null {
+export function sanitizeVisualizerEvent(raw: unknown): VisualizerEvent | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
   if (typeof rec.id !== "string" || rec.id.length === 0) return null;

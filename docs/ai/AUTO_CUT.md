@@ -68,3 +68,45 @@ Fallback (`core/visualizer.ts`). Der Planer legt nichts auf die Timeline.
 Mit `SBS_MIX_WAV` (Full Mix als WAV, ausserhalb des Repos, zum Beispiel
 `ffmpeg -i song.mp3 -ac 2 -ar 48000 /tmp/autocut-wav/mix.wav`) laeuft ein zusaetzlicher Test und gibt die
 Schnittzahl pro Abschnitt aus. Ohne die Datei wird er uebersprungen. Es liegt keine Audiodatei im Repo.
+
+## PR-B: Anwenden auf die Timeline (`applyAutoCut`)
+
+Modul `src/ai-video/autoCutApply.ts` (reine Projekt Umformung, `autoCutProject`) und `applyAutoCut(session, plan, options)`
+in `src/app/session.ts`. Genau ein `withHistory` Aufruf, also ein Undo Schritt. Tests `tests/ai-video/auto-cut-apply.test.ts`.
+Gestapelt auf PR #32. Keine Schema Aenderung (`schemaVersion` bleibt 5): VIS Events und Clips sind bestehende Felder. Einzige
+Aenderung ausserhalb: `sanitizeVisualizerEvent` in `core/project.ts` ist jetzt exportiert (gleiche Regeln wie beim Laden).
+
+### Was geschrieben wird
+
+- VIS Schnitte werden `visualizer.events` (sortiert, ohne Ueberlappung). VIS wird dabei eingeschaltet und nicht stumm.
+  Ein altes VIS Fenster oder der Standard Fallback ohne Events fallen ausserhalb des Bereichs weg, sobald Events existieren.
+- Medien Schnitte werden Clips auf V1 mit eigenem `sourceInMs`/`sourceOutMs`, Rate 1, harte Schnitte, keine Transitions.
+  A Spuren, Transitions, Marker, Playhead und IN/OUT bleiben unberuehrt. Der Song kommt in PR-C auf A1.
+- Videos mit eigenem Ton haetten keinen verknuepften A Clip und wuerden neben dem Song mitspielen. Darum wird V1 stumm
+  geschaltet (`silenceMediaAudio`, Standard an): das Bild bleibt, nur der Ton der Clips fehlt. Nur wenn wirklich ein Video
+  mit Ton gesetzt wird und V1 nicht schon stumm ist. Mit `silenceMediaAudio: false` bleibt V1 wie sie ist.
+- IDs sind deterministisch: `ac_ve_<tag>_<i>` und `ac_clip_<tag>_<i>`, `<tag>` ist ein Hash der Schnitte. So sind erzeugte
+  Objekte erkennbar (`isAutoCutId`). Ein ID Konflikt bricht ab.
+- `updatedAt` bleibt, ausser der Aufrufer gibt `stamp` (ISO Zeit) mit. Im Modul gibt es keine Uhr und keinen Zufall.
+
+### Plan Pruefung und Fehler
+
+Der Plan wird vor dem Schreiben neu geprueft (Version, Index, ganze ms, lueckenlos, Spur passt zur Quelle, Szenen ID im
+Katalog, Asset da, nicht fehlend, richtige Art, Fenster im Asset). Bei jedem Fehler bleibt das Projekt gleich, es gibt keinen
+History Eintrag, nur `session.error` mit `CODE: Text`. Codes: `AUTOCUT_INVALID_PLAN`, `AUTOCUT_INVALID_OPTIONS`,
+`AUTOCUT_ASSET_MISSING`, `AUTOCUT_NO_V1`, `AUTOCUT_TARGET_NOT_EMPTY`, `AUTOCUT_TARGET_LOCKED`, `AUTOCUT_TARGET_LINKED`,
+`AUTOCUT_ID_COLLISION`.
+
+### Vorhandener Inhalt im Zielbereich
+
+Zielbereich ist von Beginn des ersten bis Ende des letzten Schnitts. Standard: Abbruch mit `AUTOCUT_TARGET_NOT_EMPTY`, wenn dort
+V1 Clips (bei Medien Schnitten) oder VIS Events und VIS Cues (bei VIS Schnitten) liegen. Mit `replaceExisting: true` wird nur
+dieser Bereich geleert, im selben Undo Schritt: Clips und Events, die herausragen, werden gekuerzt, ein Clip oder Event ueber
+den ganzen Bereich wird geteilt (rechter Teil bekommt die ID `<id>~r`), Cues im Bereich entfallen, Transitions entfernter Clips
+entfallen. Gesperrte V1 Clips (`AUTOCUT_TARGET_LOCKED`) und V1 Clips mit verknuepftem A Clip (`AUTOCUT_TARGET_LINKED`) werden
+abgelehnt, damit nie eine A Spur angefasst wird.
+
+### Export
+
+Die Export Planung (`jobFromProject`) deckt die ganze Songlaenge ab. Die Tests pruefen an jedem Schnittpunkt (und 1 ms davor
+und danach) die Bildquelle und dass kein Frame schwarz ist. Der Export Pfad selbst ist unveraendert.

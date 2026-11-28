@@ -168,6 +168,9 @@ import {
   scrollZoomAroundPlayhead,
 } from "../core/zoom";
 
+import { autoCutProject, type AutoCutApplyOptions } from "../ai-video/autoCutApply";
+import type { AutoCutPlan } from "../ai-video/autoCutPlanner";
+
 export interface Session {
   project: Project;
   history: HistoryStack;
@@ -1002,6 +1005,20 @@ export function applyMarkerBatch(
   let next = session.project;
   for (const m of markers) next = addMarker(next, m.timeMs, m.label);
   return withHistory(session, next, status);
+}
+
+/**
+ * Applies an Auto-Cut plan (PR-A) as ONE undoable step (single withHistory). VIS shots become
+ * VIS events, media shots become V1 clips. The plan is re-validated first; on any error the
+ * session is returned unchanged except for `error` (no history entry, nothing written).
+ * See ai-video/autoCutApply.ts for the rules and the typed error codes.
+ */
+export function applyAutoCut(session: Session, plan: AutoCutPlan, options: AutoCutApplyOptions = {}): Session {
+  const result = autoCutProject(session.project, plan, options);
+  if (!result.ok) return { ...session, error: `${result.error.code}: ${result.error.message}` };
+  const { summary } = result;
+  const parts = [`${summary.clipsAdded} clips`, `${summary.visEventsAdded} VIS events`];
+  return withHistory(session, result.project, `Auto-Cut applied (${parts.join(", ")})`);
 }
 
 function selectedVisEvent(session: Session) {
