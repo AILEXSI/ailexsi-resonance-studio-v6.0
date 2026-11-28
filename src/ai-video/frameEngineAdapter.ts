@@ -40,8 +40,13 @@ import {
 
 export const FRAME_ENGINE_ADAPTER_VERSION = "adapter-1.0.0";
 
-/** Upper bound for output and model fps. */
-export const MAX_ADAPTER_FPS = 1000;
+/** Upper bound for output and model fps.
+ *  240 covers every documented profile (Wan 16, LTX 24/25, generic 24, exporter 24/25/30)
+ *  and NTSC 30000/1001, with headroom, without allowing a 1000 fps input to inflate
+ *  frameRequestsForScene arrays. */
+export const MAX_ADAPTER_FPS = 240;
+/** Upper bound for the number of scenes in one plan. Beyond this: INVALID_INPUT. */
+export const MAX_ADAPTER_SCENES = 10_000;
 /** Upper bound for the explicit timeline offset (24 h). */
 export const MAX_TIMELINE_OFFSET_SEC = 24 * 60 * 60;
 /** Tolerance for float invariants that the slicer derives arithmetically. */
@@ -216,6 +221,9 @@ export function validateSceneTimeline(input: {
   });
   if (!Array.isArray(scenes)) return err("INVALID_INPUT", "scenes is not an array");
   if (scenes.length === 0) return err("NO_SCENES", "no scenes to map");
+  if (scenes.length > MAX_ADAPTER_SCENES) {
+    return err("INVALID_INPUT", `scene count ${scenes.length} exceeds MAX_ADAPTER_SCENES (${MAX_ADAPTER_SCENES})`);
+  }
   if (!Number.isInteger(sr) || sr < MIN_SAMPLE_RATE || sr > MAX_SAMPLE_RATE) {
     return err("INVALID_INPUT", `sampleRate ${String(sr)} outside ${MIN_SAMPLE_RATE}..${MAX_SAMPLE_RATE}`);
   }
@@ -291,8 +299,23 @@ export interface SceneFrameRequests {
   modelFrameIndexes: number[];
 }
 
-/** Per output frame requests for one adapted scene (pure, for preview or export planning). */
-export function frameRequestsForScene(scene: AdaptedScene, outputFps: number): SceneFrameRequests {
+export type FrameRequestsOutcome =
+  | { ok: true; requests: SceneFrameRequests }
+  | { ok: false; error: FrameEngineAdapterError };
+
+/** Per output frame requests for one adapted scene (pure, for preview or export planning).
+ *  Fail closed: invalid outputFps yields a typed INVALID_FPS error, never a nonsense array. */
+export function frameRequestsForScene(scene: AdaptedScene, outputFps: number): FrameRequestsOutcome {
+  if (!validFps(outputFps)) {
+    return {
+      ok: false,
+      error: {
+        code: "INVALID_FPS",
+        message: `outputFps ${String(outputFps)} must be in (0, ${MAX_ADAPTER_FPS}]`,
+        sceneIndex: scene && typeof scene.sceneIndex === "number" ? scene.sceneIndex : null,
+      },
+    };
+  }
   const timelineFrames: number[] = [];
   const sourceTimesSec: number[] = [];
   const modelFrameIndexes: number[] = [];
@@ -302,7 +325,7 @@ export function frameRequestsForScene(scene: AdaptedScene, outputFps: number): S
     sourceTimesSec.push(t);
     modelFrameIndexes.push(modelFrameIndexAt(t, scene.model.fps, scene.model.frameCount));
   }
-  return { timelineFrames, sourceTimesSec, modelFrameIndexes };
+  return { ok: true, requests: { timelineFrames, sourceTimesSec, modelFrameIndexes } };
 }
 
 function boundary(sample: number, sr: number, fps: number): AdaptedBoundary {
