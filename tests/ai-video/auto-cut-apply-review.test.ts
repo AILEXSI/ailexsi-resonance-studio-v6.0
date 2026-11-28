@@ -7,7 +7,7 @@ import {
   type AutoCutApplyOptions,
 } from "../../src/ai-video/autoCutApply";
 import { planAutoCut, type AutoCutInput, type AutoCutLabel, type AutoCutOptions, type AutoCutPlan, type AutoCutPoolAsset } from "../../src/ai-video/autoCutPlanner";
-import { applyAutoCut, applyUndo, createSession, type Session } from "../../src/app/session";
+import { applyAutoCut, applyAutoCutDetailed, applyUndo, createSession, type Session } from "../../src/app/session";
 import { createMemoryBlobStore } from "../../src/core/persistence";
 import { sanitizeClip } from "../../src/core/project";
 import { clipEndMs, FRAME_MS } from "../../src/core/models";
@@ -333,9 +333,10 @@ describe("N1: the V1 mute warns about audible clips outside the range", () => {
   it("clips trimmed or inside the range are not counted as outside", () => {
     const spanning = clip({ id: "span", assetId: "v-a", trackId: "V1", startMs: 0, durationMs: 50_000, sourceOutMs: 50_000 });
     const out = expectOk(sessionWith({ assets: VIDEOS, clips: [spanning] }).project, poolPlan, { replaceExisting: true });
-    // the trimmed pieces of the spanning clip lie outside the range and keep their sound, so they are counted (right piece only here)
+    // one user clip with sound outside the range is one clip, however many pieces it is cut into (N10)
     const w = out.summary.warnings.find((x) => x.code === "AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS");
-    expect(w?.count ?? 0).toBe(re < 50_000 ? 1 : 0);
+    expect(re).toBeLessThan(50_000);
+    expect(w?.count).toBe(1);
   });
 });
 
@@ -400,7 +401,7 @@ describe("N3: song check", () => {
   });
 
   it("without song the apply still works and says so", () => {
-    expect(codesOf(expectOk(proj(), visPlan))).toContain("AUTOCUT_SONG_NOT_VERIFIED:0");
+    expect(codesOf(expectOk(proj(), visPlan))).toContain("AUTOCUT_SONG_NOT_VERIFIED:1");
   });
 
   it("refuses: asset missing, flagged missing, wrong kind", () => {
@@ -449,5 +450,172 @@ describe("N3: song check", () => {
   it("a wrong long asset id is cut in the message", () => {
     const msg = expectRefused(proj(), visPlan, { song: { assetId: "s".repeat(3000), durationMs: planEnd } }, "AUTOCUT_SONG_MISMATCH");
     expect(msg.length).toBeLessThan(250);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Re-QA N7 to N10
+// ---------------------------------------------------------------------------
+
+describe("N7: the song tolerance is one frame of the plan fps", () => {
+  const gridFor = (songMs: number): AutoCutInput => {
+    const dur = songMs / 1000;
+    const beats = Array.from({ length: Math.floor(dur / 0.5) }, (_, i) => ({ time: i * 0.5, beatPosition: (i % 4) + 1 }));
+    return { duration: dur, beatsPerBar: 4, beats, sections: [{ index: 0, label: "drop", startTime: 0, endTime: dur }], scenes: [{ startTime: 0, endTime: dur, energy: 0.7 }] };
+  };
+  const projectFor = (songMs: number) => sessionWith({ assets: [asset({ id: "song", kind: "audio", durationMs: songMs, hasAudio: true, objectUrl: "blob:s" })] }).project;
+
+  it("song lengths 12000 to 12999 ms: no valid plan is rejected at 24, 25, 30 and 60 fps, nearest and ceil", () => {
+    for (const fps of [24, 25, 30, 60]) {
+      for (const rounding of ["nearest", "ceil"] as const) {
+        let rejected = 0;
+        let maxOver = 0;
+        for (let songMs = 12_000; songMs < 13_000; songMs++) {
+          const plan = planOf(gridFor(songMs), { fps, rounding });
+          maxOver = Math.max(maxOver, plan.shots[plan.shots.length - 1]!.endMs - songMs);
+          const out = autoCutProject(projectFor(songMs), plan, { song: { assetId: "song", durationMs: songMs } });
+          if (!out.ok) rejected += 1;
+        }
+        expect(rejected, `${fps} ${rounding} (max overshoot ${maxOver} ms)`).toBe(0);
+      }
+    }
+  }, 60_000);
+
+  it("24 fps ceil really overshoots by more than 1/30 s, and still more than one 24 fps frame is refused", () => {
+    let over = 0;
+    for (let songMs = 12_000; songMs < 12_100; songMs++) {
+      const plan = planOf(gridFor(songMs), { fps: 24, rounding: "ceil" });
+      over = Math.max(over, plan.shots[plan.shots.length - 1]!.endMs - songMs);
+    }
+    expect(over).toBeGreaterThan(FRAME_MS);
+    expect(over).toBeLessThanOrEqual(1000 / 24 + 1);
+    const plan = planOf(gridFor(12_000), { fps: 24, rounding: "ceil" });
+    const end = plan.shots[plan.shots.length - 1]!.endMs;
+    expectRefused(projectFor(end - 43), plan, { song: { assetId: "song", durationMs: end - 43 } }, "AUTOCUT_SONG_MISMATCH");
+    expectOk(projectFor(end - 41), plan, { song: { assetId: "song", durationMs: end - 41 } });
+  });
+
+  it("the tolerance never drops below 1/30 s (60 fps plan)", () => {
+    const plan = planOf(gridFor(12_000), { fps: 60, rounding: "nearest" });
+    const end = plan.shots[plan.shots.length - 1]!.endMs;
+    expectOk(projectFor(end - 33), plan, { song: { assetId: "song", durationMs: end - 33 } });
+    expectRefused(projectFor(end - 34), plan, { song: { assetId: "song", durationMs: end - 34 } }, "AUTOCUT_SONG_MISMATCH");
+  });
+
+  it("an invalid fps in the plan fails closed when a song is given", () => {
+    for (const fps of [0, -1, 241, Number.NaN, "30", undefined]) {
+      const plan = planCopy(visPlan);
+      (plan.options as { fps: unknown }).fps = fps;
+      expectRefused(sessionWith({ assets: [asset({ id: "song", kind: "audio", durationMs: songMsOf(plan) })] }).project, plan, { song: { assetId: "song", durationMs: songMsOf(plan) } }, "AUTOCUT_INVALID_PLAN");
+    }
+  });
+});
+
+function songMsOf(plan: AutoCutPlan): number {
+  return plan.shots[plan.shots.length - 1]!.endMs;
+}
+
+describe("N8: the song check uses the first shot start, not the claimed offset", () => {
+  const withOffset = (offsetMs: number): AutoCutPlan => planOf(input, { timelineOffsetMs: offsetMs });
+  const songProject = (ms: number) => sessionWith({ assets: [asset({ id: "song", kind: "audio", durationMs: ms, hasAudio: true, objectUrl: "blob:s" })] }).project;
+
+  it("an offset in the options that disagrees with shots[0].startMs is refused (both directions)", () => {
+    const base = withOffset(7000);
+    const dur = songMsOf(base) - 7000;
+    for (const claimed of [99_999, 0, 6999, 7001]) {
+      const plan = planCopy(base);
+      (plan.options as { timelineOffsetMs: number }).timelineOffsetMs = claimed;
+      const msg = expectRefused(songProject(dur), plan, { song: { assetId: "song", durationMs: dur } }, "AUTOCUT_INVALID_PLAN");
+      expect(msg).toContain("timelineOffsetMs");
+    }
+  });
+
+  it("the QA case: shots start at 7000, options claim 99999, a 5 s song is not accepted", () => {
+    const plan = planCopy(withOffset(7000));
+    (plan.options as { timelineOffsetMs: number }).timelineOffsetMs = 99_999;
+    expectRefused(songProject(5000), plan, { song: { assetId: "song", durationMs: 5000 } }, "AUTOCUT_INVALID_PLAN");
+  });
+
+  it("a consistent offset works and the overshoot is measured from the first shot", () => {
+    const plan = withOffset(7000);
+    const dur = songMsOf(plan) - 7000;
+    expectOk(songProject(dur), plan, { song: { assetId: "song", durationMs: dur } });
+    expectRefused(songProject(dur - 100), plan, { song: { assetId: "song", durationMs: dur - 100 } }, "AUTOCUT_SONG_MISMATCH");
+  });
+
+  it("without song the offset claim is not checked (no song, no check)", () => {
+    const plan = planCopy(withOffset(7000));
+    (plan.options as { timelineOffsetMs: number }).timelineOffsetMs = 99_999;
+    expectOk(sessionWith().project, plan);
+  });
+});
+
+describe("N9: session.applyAutoCutDetailed passes summary and warnings through", () => {
+  it("returns the summary with the SONG_NOT_VERIFIED warning (count 1) and shows it in the status", () => {
+    const s = sessionWith();
+    const r = applyAutoCutDetailed(s, visPlan);
+    expect(r.error).toBeNull();
+    expect(r.summary).not.toBeNull();
+    const w = r.summary!.warnings.find((x) => x.code === "AUTOCUT_SONG_NOT_VERIFIED");
+    expect(w?.count).toBe(1);
+    expect(r.session.status).toContain("AUTOCUT_SONG_NOT_VERIFIED:1");
+    expect(r.session.history.past.length).toBe(s.history.past.length + 1);
+    expect(applyAutoCut(s, visPlan).project).toEqual(r.session.project);
+  });
+
+  it("with a song there is no such warning, other warnings are passed through with their counts", () => {
+    const end = songMsOf(visPlan);
+    const s = sessionWith({
+      assets: [asset({ id: "song", kind: "audio", durationMs: end }), ...VIDEOS],
+      clips: [clip({ id: "u", assetId: "v-b", trackId: "V1", startMs: 1000, durationMs: 4000 })],
+    });
+    const r = applyAutoCutDetailed(s, visPlan, { song: { assetId: "song", durationMs: end } });
+    expect(r.error).toBeNull();
+    const codes = r.summary!.warnings.map((x) => `${x.code}:${x.count}`);
+    expect(codes).toEqual(["AUTOCUT_VIS_COVERED_BY_V1:1"]);
+    expect(r.session.status).toContain("AUTOCUT_VIS_COVERED_BY_V1:1");
+  });
+
+  it("an error returns the typed error and no summary, session unchanged except error", () => {
+    const s = sessionWith();
+    const bad = planCopy(visPlan);
+    bad.shots = [];
+    const fs = frozen(s);
+    const r = applyAutoCutDetailed(fs, frozen(bad));
+    expect(r.summary).toBeNull();
+    expect(r.error?.code).toBe("AUTOCUT_INVALID_PLAN");
+    expect(r.session.project).toBe(fs.project);
+    expect(r.session.history.past.length).toBe(s.history.past.length);
+    expect(r.session.error).toContain("AUTOCUT_INVALID_PLAN");
+  });
+});
+
+describe("N10: the mute warning counts distinct user clips", () => {
+  const userClip = (id: string, patch: Partial<Clip> = {}) =>
+    clip({ id, assetId: "v-a", trackId: "V1", startMs: 200_000, durationMs: 1000, sourceInMs: 0, sourceOutMs: 1000, ...patch });
+
+  it("a clip cut into two pieces counts once, a clip removed inside the range does not count", () => {
+    const spanning = clip({ id: "span", assetId: "v-a", trackId: "V1", startMs: 0, durationMs: 200_000, sourceOutMs: 200_000 });
+    const out = expectOk(sessionWith({ assets: VIDEOS, clips: [spanning] }).project, planOf({ ...input, pool: POOL }, { timelineOffsetMs: 10_000 }), { replaceExisting: true });
+    expect(out.project.clips.filter((c) => c.id.startsWith("span")).length).toBe(2);
+    expect(out.summary.warnings.find((w) => w.code === "AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS")?.count).toBe(1);
+    const inside = userClip("inside", { startMs: 10_100, durationMs: 500 });
+    const out2 = expectOk(sessionWith({ assets: VIDEOS, clips: [inside] }).project, planOf({ ...input, pool: POOL }, { timelineOffsetMs: 10_000 }), { replaceExisting: true });
+    expect(out2.summary.clipsRemoved).toBe(1);
+    expect(out2.summary.warnings.some((w) => w.code === "AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS")).toBe(false);
+  });
+
+  it("earlier Auto-Cut clips outside the range are not user clips and are not counted", () => {
+    const first = expectOk(sessionWith({ assets: VIDEOS }).project, poolPlan);
+    expect(first.project.clips.some((c) => c.id.startsWith("ac_"))).toBe(true);
+    // unmute V1 again and put one real user clip with sound far away; then run a second Auto-Cut elsewhere
+    const reopened: Project = {
+      ...first.project,
+      tracks: first.project.tracks.map((t) => (t.id === "V1" ? { ...t, muted: false } : t)),
+      clips: [...first.project.clips, userClip("mine")],
+    };
+    const out = expectOk(reopened, planOf({ ...input, pool: POOL }, { timelineOffsetMs: 100_000 }));
+    expect(out.summary.v1Muted).toBe(true);
+    expect(out.summary.warnings.find((w) => w.code === "AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS")?.count).toBe(1);
   });
 });
