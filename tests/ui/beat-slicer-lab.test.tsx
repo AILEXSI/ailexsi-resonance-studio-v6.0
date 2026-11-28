@@ -11,6 +11,7 @@ import {
   STEM_FILE_TOO_LARGE_MESSAGE,
   STEM_TOO_LONG_MESSAGE,
   STEM_TOO_MANY_MESSAGE,
+  deriveSectionsAndPlan,
   formatTime,
   runLabPipeline,
 } from "../../src/ui/beat-slicer-lab/labModel";
@@ -559,6 +560,68 @@ describe("BeatSlicerLab component", () => {
       expect(byId(h, "beat-lab-stats")).toBeNull();
       expect(byId(h, "beat-lab-sections-block")).toBeNull();
       expect(byId(h, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+    });
+
+    it("does not derive sections from a stale result after a role switch or after importing drums", async () => {
+      const songBuf = labKickBuffer(120, 64, 0.5);
+      const drumsBuf = labKickBuffer(120, 80, 0.5);
+      expect(Math.abs(songBuf.length / songBuf.sampleRate - drumsBuf.length / drumsBuf.sampleRate)).toBeGreaterThan(1);
+      const derive = vi.fn((result: Parameters<typeof deriveSectionsAndPlan>[0], source: Parameters<typeof deriveSectionsAndPlan>[1], used?: number) => {
+        const bufDur = source.buffer.length / source.buffer.sampleRate;
+        expect(Math.abs(result.duration - bufDur), `stale derive: result ${result.duration}s on buffer ${bufDur}s`).toBeLessThan(1e-6);
+        return deriveSectionsAndPlan(result, source, used);
+      });
+      const mount = async () => {
+        host = document.createElement("div");
+        document.body.appendChild(host);
+        root = createRoot(host);
+        const workers = fakeWorkerFactory("auto");
+        const decode = vi.fn(async (file: File) => (/drums/i.test(file.name) ? drumsBuf : songBuf));
+        await act(async () => {
+          root!.render(<BeatSlicerLab open decode={decode} createWorker={workers.factory} derive={derive} />);
+        });
+        return host;
+      };
+      const by = (h: HTMLElement, id: string) => h.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      const all = (h: HTMLElement, id: string) => h.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`);
+
+      // Role switch: drums (80 s) is the source, then the drums role becomes other. Source is the 64 s song.
+      const h1 = await mount();
+      await act(async () => setFiles(by(h1, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II.mp3", "PERCEPTION II (Drums).wav"]));
+      await flush();
+      await act(async () => by(h1, "beat-lab-analyze")!.click());
+      await flush();
+      expect(by(h1, "beat-lab-source")!.getAttribute("data-kind")).toBe("drums");
+      expect(by(h1, "beat-lab-sections-block")).toBeTruthy();
+      const afterDrums = derive.mock.calls.length;
+      expect(afterDrums).toBeGreaterThan(0);
+      const roles = all(h1, "beat-lab-role") as unknown as NodeListOf<HTMLSelectElement>;
+      expect(roles[1].value).toBe("drums");
+      await act(async () => setSelect(roles[1], "other"));
+      expect(by(h1, "beat-lab-sections-block")).toBeNull();
+      expect(by(h1, "beat-lab-stats")).toBeNull();
+      expect(derive.mock.calls.length).toBe(afterDrums);
+      expect(by(h1, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
+
+      await act(async () => root!.unmount());
+      host?.remove();
+      derive.mockClear();
+
+      // Import: song (64 s) is analyzed, then a drums stem (80 s) is added.
+      const h2 = await mount();
+      await act(async () => setFiles(by(h2, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II.mp3"]));
+      await flush();
+      await act(async () => by(h2, "beat-lab-analyze")!.click());
+      await flush();
+      expect(by(h2, "beat-lab-source")!.getAttribute("data-kind")).toBe("mix");
+      const afterMix = derive.mock.calls.length;
+      expect(afterMix).toBeGreaterThan(0);
+      await act(async () => setFiles(by(h2, "beat-lab-input") as HTMLInputElement, ["PERCEPTION II (Drums).wav"]));
+      await flush();
+      expect(by(h2, "beat-lab-sections-block")).toBeNull();
+      expect(by(h2, "beat-lab-stats")).toBeNull();
+      expect(derive.mock.calls.length).toBe(afterMix);
+      expect(by(h2, "beat-lab-validation")!.getAttribute("data-code")).toBe("OK");
     });
   });
 

@@ -21,8 +21,12 @@ verworfen.
    mit `OfflineAudioContext(2, 1, 48000).decodeAudioData`, also immer auf 48 kHz, unabhaengig von der
    Ausgabegeraet Rate. Keine Tauri oder Rust Befehle, keine Clip Verwaltung, keine Dateien auf Disk.
 2. **Rolle**: pro Datei Song (Mix), Drums, Bass, Gesang, Musik oder Sonstiges. Vorschlag aus dem
-   Dateinamen (drum, kick, schlagzeug sowie perc und beat als ganze Woerter ergeben Drums, ein Titel
-   wie PERCEPTION bleibt ein Song). Ein Name ohne Stem Stichwort ist ein **Song (Mix)**. Eine weitere
+   Dateinamen, nur als ganze Woerter. Trennzeichen sind `_`, `-`, `.`, Ziffern und alle anderen
+   Nichtbuchstaben (Leerzeichen, Klammern). Damit bleiben `perc_loop`, `Beat-01`, `kick_02`,
+   `vocals.wav` und `Percussion` Stems, Titel wie PERCEPTION, Kickstarter, Mother, Another Day
+   und Melody aber ein Song. Enthaelt der Titel ein Rollenwort als eigenes Wort, gilt diese Rolle:
+   **Beat It** wird Drums (gleiche Regel wie Beat-01), **Voice of Reason** wird Gesang. Die Rolle
+   laesst sich im Dropdown aendern. Ein Name ohne Stem Stichwort ist ein **Song (Mix)**. Eine weitere
    solche Datei wird Sonstiges. Quelle der Analyse: genau ein Drums Stem, sonst genau ein Song.
    Ohne beides ist **Analysieren** gesperrt ("Kein Song und kein Drums Stem"), bei mehreren Drums
    oder mehreren Songs ebenfalls.
@@ -163,7 +167,10 @@ Ein fertiger Song als MP3 oder WAV reicht. Stems sind nur ein optionales Extra f
   (24 fps). Angezeigt werden Abschnitte (Label, Start, Ende, Takte, Konfidenz), Warnungen und die
   Szenenzahl des Frame Engine Plans. Es wird nur das Audio der Quelle uebergeben (rund 0,5 s fuer
   6:27). Weitere Stems fliessen wegen der Onset Analyse (mehrere Sekunden je Stem) noch nicht in die
-  Abschnitte ein, sie bleiben Wiedergabe Zusatz.
+  Abschnitte ein, sie bleiben Wiedergabe Zusatz. Die Ableitung laeuft nur, wenn das angezeigte
+  Ergebnis zur aktuellen Quelle gehoert (gleiche Stem Id). Bei einem Quellwechsel per Rolle oder
+  Import wird das Ergebnis in demselben Schritt verworfen, es gibt keine Zwischenberechnung auf
+  dem neuen Puffer.
 - Fuenf Labels (intro, buildup, breakdown, drop, outro) plus unknown, unveraendert. Der Planner
   (PR #30) bleibt aus (Flag) und ist nicht eingebunden.
 - **Echter Test lokal**: `SBS_MIX_WAV` auf eine WAV des Songs setzen (Standard

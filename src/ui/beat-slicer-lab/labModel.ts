@@ -197,17 +197,36 @@ export interface LabStem {
 }
 
 /**
- * Role guess from the file name (Suno stems usually carry "(Drums)", "(Bass)" ...).
- * A name that matches no stem keyword is a finished song: role "mix" (default source).
+ * Role words are matched as whole words only. Letters form a word; `_`, `-`, `.`,
+ * digits and any other non-letter (spaces, parentheses) are separators. So
+ * `perc_loop`, `Beat-01`, `kick_02`, `vocals.wav` and `Percussion` still match,
+ * but `PERCEPTION`, `Kickstarter`, `Mother`, `Melody` and `heartbeat` do not.
+ *
+ * A title that contains a role word as its own word is classified as that stem
+ * (`Beat It` -> drums, `Voice of Reason` -> vocals). The role can be changed
+ * in the lab dropdown. A name that matches no stem keyword is a finished song
+ * (role "mix", the default source).
  */
+const ROLE_SEP = "[^a-z]";
+
+export function hasRoleWord(fileName: string, words: readonly string[]): boolean {
+  const parts = words.map((w) => w.toLowerCase()).filter((w) => w.length > 0 && /^[a-z]+$/.test(w));
+  if (parts.length === 0) return false;
+  return new RegExp(`(^|${ROLE_SEP})(${parts.join("|")})(${ROLE_SEP}|$)`).test(fileName.toLowerCase());
+}
+
+const DRUMS_ROLE_WORDS = ["drums", "drum", "kick", "schlagzeug", "percussion", "perc", "beats", "beat"] as const;
+const BASS_ROLE_WORDS = ["bass"] as const;
+const VOCALS_ROLE_WORDS = ["vocals", "vocal", "voices", "voice", "vox", "gesang", "stimmen", "stimme"] as const;
+const MUSIC_ROLE_WORDS = ["instrumental", "instrument", "music", "musik", "synth", "keys", "guitar", "gitarre", "piano"] as const;
+const OTHER_ROLE_WORDS = ["others", "other", "sonstiges", "sonstige", "sonstig"] as const;
+
 export function guessStemRole(fileName: string): StemRole {
-  const n = fileName.toLowerCase();
-  // "perc" and "beat" only as whole words: a song title like "PERCEPTION" is not a drums stem.
-  if (/(drum|kick|schlagzeug)/.test(n) || /(^|[^a-z])(perc|percussion|beats?)([^a-z]|$)/.test(n)) return "drums";
-  if (/bass/.test(n)) return "bass";
-  if (/(vocal|vox|voice|gesang|stimme)/.test(n)) return "vocals";
-  if (/(instrument|music|musik|melod|synth|keys|guitar|gitarre|piano)/.test(n)) return "music";
-  if (/(other|sonstig)/.test(n)) return "other";
+  if (hasRoleWord(fileName, DRUMS_ROLE_WORDS)) return "drums";
+  if (hasRoleWord(fileName, BASS_ROLE_WORDS)) return "bass";
+  if (hasRoleWord(fileName, VOCALS_ROLE_WORDS)) return "vocals";
+  if (hasRoleWord(fileName, MUSIC_ROLE_WORDS)) return "music";
+  if (hasRoleWord(fileName, OTHER_ROLE_WORDS)) return "other";
   return "mix";
 }
 
@@ -615,6 +634,11 @@ const SECTIONS_NOTES: Readonly<Record<string, string>> = Object.freeze({
  * one buffer is passed on the main thread (extra stems would cost seconds of onset
  * analysis each). Never throws. The mono copy is reserved against the decoded budget.
  */
+/** True only when the shown slicer result was computed for this stem id (H1: no stale derive). */
+export function resultMatchesSource(resultSourceId: string | null | undefined, sourceId: string | null | undefined): boolean {
+  return typeof resultSourceId === "string" && resultSourceId.length > 0 && resultSourceId === sourceId;
+}
+
 export function deriveSectionsAndPlan(
   result: StemBeatSlicerResult,
   source: { kind: AnalysisSourceKind; buffer: AudioBufferLike },

@@ -28,6 +28,7 @@ import {
   MAX_DECODED_BYTES_TOTAL,
   durationOfBuffer,
   guessStemRole,
+  resultMatchesSource,
   isLabProfile,
   markerShiftSec,
   planStemImport,
@@ -77,6 +78,53 @@ describe("labModel: stem roles", () => {
     const ok = validateStems([stem({ id: "a", role: "bass" }), stem({ id: "d", role: "drums" })]);
     expect(ok.ok).toBe(true);
     expect(ok.drums?.id).toBe("d");
+  });
+});
+
+describe("labModel: role keywords are whole words (separators: _ - . digits and other non-letters)", () => {
+  const cases: [string, ReturnType<typeof guessStemRole>][] = [
+    // QA examples (H2): substring hits must not fire; whole words must.
+    ["Mother.mp3", "mix"],
+    ["Another Day.mp3", "mix"],
+    ["Brother.wav", "mix"],
+    ["Melody.mp3", "mix"],
+    ["Kickstarter.mp3", "mix"],
+    ["Beat It.mp3", "drums"], // "beat" is a whole word, same rule as Beat-01
+    ["Voice of Reason.mp3", "vocals"], // "voice" is a whole word, same rule as Beat It
+    // Intended stem names, including separators.
+    ["perc_loop.wav", "drums"],
+    ["Beat-01.wav", "drums"],
+    ["beat01.wav", "drums"],
+    ["Beats.wav", "drums"],
+    ["Percussion.wav", "drums"],
+    ["kick_02.wav", "drums"],
+    ["vocals.wav", "vocals"],
+    ["Song (Vocals).wav", "vocals"],
+    ["Song (Drums).mp3", "drums"],
+    ["Song (Bass).wav", "bass"],
+    ["Song (Instrumental).wav", "music"],
+    ["Song (Perc).wav", "drums"],
+    ["Song_beat.wav", "drums"],
+    ["PERCEPTION II (Other).wav", "other"],
+    ["PERCEPTION II (Drums).wav", "drums"],
+    ["PERCEPTION II.mp3", "mix"],
+    ["stem-test-from-martin-2026-11-28.mp3", "mix"],
+    ["heartbeat.wav", "mix"],
+    ["upbeat.mp3", "mix"],
+    ["beatbox.wav", "mix"],
+    ["The Voice.mp3", "vocals"],
+  ];
+  it.each(cases)("%s -> %s", (name, role) => {
+    expect(guessStemRole(name)).toBe(role);
+  });
+
+  it("resultMatchesSource is true only for the same non-empty stem id", () => {
+    expect(resultMatchesSource("stem-1", "stem-1")).toBe(true);
+    expect(resultMatchesSource("stem-1", "stem-2")).toBe(false);
+    expect(resultMatchesSource(null, "stem-1")).toBe(false);
+    expect(resultMatchesSource("stem-1", null)).toBe(false);
+    expect(resultMatchesSource("", "")).toBe(false);
+    expect(resultMatchesSource(undefined, undefined)).toBe(false);
   });
 });
 
