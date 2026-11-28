@@ -540,10 +540,10 @@ type MiniProc = {
 type MiniFs = { existsSync(p: string): boolean; readFileSync(p: string): Uint8Array };
 const nodeProc = (globalThis as { process?: MiniProc }).process;
 const nodeFs = nodeProc?.getBuiltinModule?.("node:fs") as MiniFs | undefined;
-// Override the local stem path with SBS_DRUMS_WAV. Default stays /tmp/sbs/martin-drums.wav.
+// Override the local stem path with SBS_DRUMS_WAV. Default stays /tmp/sbs/drums-stem.wav.
 // Missing file: describe.skipIf, the suite is skipped cleanly (not a red, not a silent green).
 const envWav = nodeProc?.env?.SBS_DRUMS_WAV;
-const REAL_WAV = envWav && envWav.length > 0 ? envWav : "/tmp/sbs/martin-drums.wav";
+const REAL_WAV = envWav && envWav.length > 0 ? envWav : "/tmp/sbs/drums-stem.wav";
 const realAvailable = !!nodeFs && nodeFs.existsSync(REAL_WAV);
 const readFileSync = (p: string): Uint8Array => nodeFs!.readFileSync(p);
 describe.skipIf(!realAvailable)("frameEngineAdapter: real drum stem (local only, not committed)", () => {
