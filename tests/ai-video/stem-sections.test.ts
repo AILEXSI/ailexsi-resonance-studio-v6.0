@@ -439,6 +439,7 @@ describe("stemSections: hardening", () => {
   });
 
   it("exactly at the 0.35 threshold keeps the label, just below becomes unknown", () => {
+    expect(UNKNOWN_BELOW).toBe(0.35);
     const base = {
       first: false,
       last: true,
@@ -456,13 +457,26 @@ describe("stemSections: hardening", () => {
       erel: 1,
     };
     // The energy term (0.8 - erel) / 0.4 is not bit exact at 0.35. The slope
-    // term -slope / 0.3 with slope = -UNKNOWN_BELOW * 0.3 is exactly 0.35.
-    const at = labelSection({ ...base, outroSlope: -UNKNOWN_BELOW * 0.3 });
-    expect(at.confidence).toBe(UNKNOWN_BELOW);
+    // term -slope / 0.3 with literal 0.35 is exactly 0.35.
+    const at = labelSection({ ...base, outroSlope: -0.35 * 0.3 });
+    expect(at.confidence).toBe(0.35);
     expect(at.label).toBe("outro");
-    const below = labelSection({ ...base, outroSlope: -(UNKNOWN_BELOW - 1e-12) * 0.3 });
-    expect(below.confidence).toBeLessThan(UNKNOWN_BELOW);
+    const below = labelSection({ ...base, outroSlope: -(0.35 - 1e-12) * 0.3 });
+    expect(below.confidence).toBeLessThan(0.35);
     expect(below.label).toBe("unknown");
+  });
+
+  it("duplicate beat times (exact or within 1e-9 s) do not change density", () => {
+    const song = makeSong(128);
+    const base = { ...song.result, beatsPerBar: 99 };
+    const stems = { drums: song.drums, bass: song.bass, other: song.other };
+    const clean = detectSections(base, stems);
+    const extras = song.result.beats.flatMap((b) => [b, { ...b }, { ...b, time: b.time + 1e-12 }]);
+    const dup = detectSections({ ...base, beats: extras }, stems);
+    expect(dup.status).toBe("OK");
+    expect(dup.bars.map((b) => b.stems.drums!.density)).toEqual(clean.bars.map((b) => b.stems.drums!.density));
+    expect(labels(dup)).toEqual(labels(clean));
+    expect(startBars(dup)).toEqual(startBars(clean));
   });
 });
 

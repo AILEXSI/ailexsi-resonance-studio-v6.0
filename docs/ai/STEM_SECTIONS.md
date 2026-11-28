@@ -24,7 +24,7 @@ werden nicht verwendet (Schleifen, kein RangeError).
 1. **Takte** aus `result.downbeats`: Takt k ist [Downbeat k, Downbeat k+1). Der letzte Takt endet nach
    einer Median Taktlaenge (nur wenn mehr als ein halber Takt Audio uebrig ist). Audio vor dem ersten
    Downbeat (Auftakt) gehoert zum ersten Abschnitt, Audio nach dem letzten Takt zum letzten.
-   Beat Zeiten aus `result.beats` werden null sicher gelesen (`b?.time`), auf endliche Werte gefiltert und vor dem Zaehlen sortiert. Ein null Element wirft nicht.
+   Beat Zeiten aus `result.beats` werden null sicher gelesen (`b?.time`), auf endliche Werte gefiltert, sortiert und dedupliziert (exakt oder naeher als 1e-9 s). Ein null Element wirft nicht.
 2. **Merkmale pro Takt und Stem**: RMS, Tiefband RMS (One Pole Tiefpass 200 Hz), Hochband RMS (Signal minus
    One Pole Tiefpass 3 kHz), Onset Dichte (Onsets pro Beat; Drums aus `result.onsets`, andere Stems ueber
    `computeOnsetEnvelope` und `detectOnsets` des Slicers). Normiert pro Stem auf das 95. Perzentil der
