@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { assetById, clipById, type TrackId } from "../core/models";
 import { canAddAudioTrack, canRemoveAudioTrack } from "../core/audio-tracks";
 import { MEDIA_FILE_ACCEPT, preferredTrackForAsset } from "../core/media";
@@ -125,6 +125,7 @@ import {
 } from "./screens";
 import { relinkSelectionForAsset, relinkSelectionOf } from "../core/relink";
 import { Cutter } from "../ui/cutter/Cutter";
+import { LabErrorBoundary } from "../ui/beat-slicer-lab/LabErrorBoundary";
 import {
   ARRANGE_MIN_PX,
   H_SPLITTER_PX,
@@ -168,6 +169,9 @@ import {
   type LaneHeights,
 } from "../core/layout-prefs";
 
+const loadBeatSlicerLab = () => import("../ui/beat-slicer-lab/BeatSlicerLab");
+const makeBeatSlicerLab = () => lazy(loadBeatSlicerLab);
+
 export function App() {
   const [session, setSession] = useState<Session>(() => createSession());
   const sessionRef = useRef(session);
@@ -190,6 +194,16 @@ export function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsOpenRef = useRef(false);
   shortcutsOpenRef.current = shortcutsOpen;
+  const [beatLabOpen, setBeatLabOpen] = useState(false);
+  // React.lazy merkt sich einen fehlgeschlagenen Import dauerhaft; nach einem Ladefehler wird neu erzeugt.
+  const [BeatSlicerLab, setBeatSlicerLab] = useState(makeBeatSlicerLab);
+  const [labBoundaryKey, setLabBoundaryKey] = useState(0);
+  const resetBeatSlicerLab = () => {
+    setBeatSlicerLab(() => makeBeatSlicerLab());
+    setLabBoundaryKey((k) => k + 1);
+  };
+  const beatLabOpenRef = useRef(false);
+  beatLabOpenRef.current = beatLabOpen;
   const layoutStore = browserLayoutStorage();
   const [mixerCollapsed, setMixerCollapsed] = useState(() => loadMixerCollapsed(layoutStore));
   const [inspectorCollapsed, setInspectorCollapsed] = useState(() => loadInspectorCollapsed(layoutStore));
@@ -428,6 +442,17 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Beat-Slicer Lab overlay: editor shortcuts stay off while it is open.
+      if (beatLabOpenRef.current) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          // Capture on window runs before bubble listeners (Timeline overflow / VIS).
+          // Only Escape is stopped, so Lab inputs still receive other keys.
+          e.stopPropagation();
+          setBeatLabOpen(false);
+        }
+        return;
+      }
       if (e.key === "Escape" && projectPanelOpenRef.current) {
         e.preventDefault();
         setProjectPanelOpen(false);
@@ -1424,6 +1449,7 @@ export function App() {
         projectName={session.project.name}
         projectDirty={isProjectDirty(session)}
         onRenameProject={(name) => runCommand({ type: "renameProject", name })}
+        onOpenBeatLab={() => setBeatLabOpen(true)}
       />
       <input
         type="file"
@@ -1852,6 +1878,20 @@ export function App() {
       />
 
       <ShortcutsOverlay open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {beatLabOpen ? (
+        <LabErrorBoundary
+          key={labBoundaryKey}
+          onClose={() => {
+            setBeatLabOpen(false);
+            resetBeatSlicerLab();
+          }}
+          onRetry={resetBeatSlicerLab}
+        >
+          <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
+            <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} />
+          </Suspense>
+        </LabErrorBoundary>
+      ) : null}
 
       <footer className="status" data-testid="status">
         <span>{session.status}</span>

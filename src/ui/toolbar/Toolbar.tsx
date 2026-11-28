@@ -13,6 +13,8 @@ interface Props {
   projectName?: string;
   onRenameProject?: (name: string) => void;
   projectDirty?: boolean;
+  /** Opens the Beat-Slicer Lab test page; the button is only rendered when set. */
+  onOpenBeatLab?: () => void;
 }
 
 export function Toolbar({
@@ -26,6 +28,7 @@ export function Toolbar({
   projectName = "Untitled Resonance",
   onRenameProject,
   projectDirty = false,
+  onOpenBeatLab,
 }: Props) {
   return (
     <header className="toolbar" data-testid="toolbar">
@@ -55,6 +58,13 @@ export function Toolbar({
         <ScreenNav screen={screen} onSelect={onSelectScreen ?? (() => {})} />
         </div>
       </div>
+      {onOpenBeatLab ? (
+        <div className="toolbar-group" data-group="lab">
+          <button type="button" data-testid="toolbar-beat-lab" title="Beat-Slicer Labor (Testseite)" onClick={onOpenBeatLab}>
+            Beat-Slicer Labor
+          </button>
+        </div>
+      ) : null}
       <div className="toolbar-brand">
         <input
           className="project-name"
