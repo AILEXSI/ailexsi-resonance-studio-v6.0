@@ -33,6 +33,13 @@ import {
 
 export const STEM_BEAT_SLICER_VERSION = "phase1-1.0.0";
 
+/** Inclusive lower bound for sampleRate. Values outside this range are INVALID_INPUT before any FFT. */
+export const MIN_SAMPLE_RATE = 8000;
+/** Inclusive upper bound for sampleRate. Values outside this range are INVALID_INPUT before any FFT. */
+export const MAX_SAMPLE_RATE = 384000;
+/** Inclusive maximum audio duration in seconds (20 minutes). Longer buffers are INVALID_INPUT before any FFT. */
+export const MAX_DURATION_SEC = 20 * 60;
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -133,7 +140,13 @@ export interface StemBeatSlicerOptions {
   allowTimeBasedScenes?: boolean;
 }
 
-export type StemBeatStatus = "OK" | "EMPTY" | "INVALID_INPUT" | "TOO_SHORT" | "NO_RHYTHM";
+export type StemBeatStatus =
+  | "OK"
+  | "EMPTY"
+  | "INVALID_INPUT"
+  | "TOO_SHORT"
+  | "NO_RHYTHM"
+  | "SCENE_PLAN_INFEASIBLE";
 
 export interface OnsetEvent {
   /** Seconds from buffer start. */
@@ -864,13 +877,23 @@ export function analyzeStemSamples(
   const resolved = resolveProfile(options.modelProfile);
   const profile = resolved ?? VIDEO_MODEL_PROFILES["wan-2.1"];
   const sr = Number.isFinite(sampleRate) ? sampleRate : 0;
-  const duration = sr > 0 && samples ? samples.length / sr : 0;
+  const duration = sr > 0 && samples instanceof Float32Array ? samples.length / sr : 0;
 
   if (!resolved) warnings.push("INVALID_PROFILE");
   if (!(sr > 0)) warnings.push("INVALID_SAMPLE_RATE");
+  else if (sr < MIN_SAMPLE_RATE || sr > MAX_SAMPLE_RATE) warnings.push("SAMPLE_RATE_OUT_OF_RANGE");
   if (!(samples instanceof Float32Array)) warnings.push("INVALID_SAMPLES");
   if (!Number.isInteger(beatsPerBar) || beatsPerBar < 1) warnings.push("INVALID_BEATS_PER_BAR");
   if (!(minSceneSec > 0) || !(maxSceneSec >= minSceneSec)) warnings.push("INVALID_SCENE_RANGE");
+  // Duration cap before the NaN scan and before any FFT or envelope allocation.
+  if (
+    samples instanceof Float32Array &&
+    sr >= MIN_SAMPLE_RATE &&
+    sr <= MAX_SAMPLE_RATE &&
+    duration > MAX_DURATION_SEC
+  ) {
+    warnings.push(`DURATION_OUT_OF_RANGE:${duration.toFixed(3)}s`);
+  }
   if (warnings.length > 0) return emptyResult("INVALID_INPUT", warnings, sr, duration, profile, beatsPerBar);
 
   let nonFinite = 0;
@@ -981,6 +1004,7 @@ export function analyzeStemSamples(
   });
   if (!path) {
     warnings.push("SCENE_PLAN_INFEASIBLE");
+    base.status = "SCENE_PLAN_INFEASIBLE";
     return base;
   }
 
@@ -1093,3 +1117,101 @@ export async function decodeAndAnalyzeStem(
   const buffer = await ctx.decodeAudioData(data.slice(0));
   return analyzeStemBuffer(buffer, options);
 }
+
+// ---------------------------------------------------------------------------
+// WAV parser (used by the CLI; no decoder dependency)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a RIFF/WAVE file into an AudioBuffer-like object.
+ * Validates the fmt chunk (size, format, channels, bits, sampleRate) and the
+ * data size before allocating channel buffers. Throws a clear Error otherwise.
+ * Accepts PCM (format 1, 16/24/32 bit) and IEEE float (format 3, 32 bit).
+ */
+export function parseWav(buf: Uint8Array): AudioBufferLike {
+  if (buf == null || buf.length < 12) throw new Error("not a RIFF/WAVE file");
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const tag = (o: number): string =>
+    o + 3 < buf.length ? String.fromCharCode(buf[o], buf[o + 1], buf[o + 2], buf[o + 3]) : "";
+  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file");
+  let off = 12;
+  let fmt: { format: number; channels: number; sampleRate: number; bits: number; size: number } | null = null;
+  let data: { offset: number; size: number } | null = null;
+  while (off + 8 <= buf.length) {
+    const id = tag(off);
+    let size = dv.getUint32(off + 4, true);
+    const body = off + 8;
+    if (body > buf.length) throw new Error(`truncated ${id || "chunk"} header`);
+    if (id === "fmt ") {
+      if (size < 16) throw new Error("fmt chunk too short");
+      if (body + 16 > buf.length) throw new Error("truncated fmt chunk");
+      let format = dv.getUint16(body, true);
+      const channels = dv.getUint16(body + 2, true);
+      const sampleRate = dv.getUint32(body + 4, true);
+      const bits = dv.getUint16(body + 14, true);
+      if (format === 0xfffe) {
+        if (size < 26 || body + 26 > buf.length) throw new Error("truncated extensible fmt chunk");
+        format = dv.getUint16(body + 24, true);
+      }
+      fmt = { format, channels, sampleRate, bits, size };
+    } else if (id === "data") {
+      if (size === 0xffffffff || body + size > buf.length) size = buf.length - body;
+      if (size < 0) throw new Error("invalid data chunk size");
+      data = { offset: body, size };
+    }
+    const next = body + size + (size % 2);
+    if (next <= off) throw new Error("invalid chunk size");
+    off = next;
+  }
+  if (!fmt || !data) throw new Error("missing fmt or data chunk");
+  const { format, channels, sampleRate, bits } = fmt;
+  if (format !== 1 && format !== 3) throw new Error(`unsupported WAV format ${format}`);
+  if (!Number.isInteger(channels) || channels < 1 || channels > 32) {
+    throw new Error(`invalid channel count ${channels}`);
+  }
+  if (format === 3) {
+    if (bits !== 32) throw new Error(`IEEE float WAV must be 32 bit, got ${bits}`);
+  } else if (bits !== 16 && bits !== 24 && bits !== 32) {
+    throw new Error(`unsupported PCM bit depth ${bits}`);
+  }
+  if (!Number.isFinite(sampleRate) || sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE) {
+    throw new Error(`sample rate out of range: ${sampleRate}`);
+  }
+  const bytes = bits / 8;
+  const frameBytes = bytes * channels;
+  if (data.offset + data.size > buf.length) throw new Error("data chunk truncated");
+  if (frameBytes <= 0 || data.size % frameBytes !== 0) {
+    throw new Error("data chunk size is not a multiple of the frame size");
+  }
+  const frames = data.size / frameBytes;
+  if (!Number.isInteger(frames) || frames < 0 || !Number.isSafeInteger(frames)) {
+    throw new Error("invalid frame count");
+  }
+  if (sampleRate > 0 && frames / sampleRate > MAX_DURATION_SEC) {
+    throw new Error(`duration exceeds ${MAX_DURATION_SEC} s`);
+  }
+
+  const chans = Array.from({ length: channels }, () => new Float32Array(frames));
+  for (let f = 0; f < frames; f++) {
+    for (let c = 0; c < channels; c++) {
+      const pos = data.offset + (f * channels + c) * bytes;
+      let v: number;
+      if (format === 3 && bits === 32) v = dv.getFloat32(pos, true);
+      else if (format === 1 && bits === 16) v = dv.getInt16(pos, true) / 32768;
+      else if (format === 1 && bits === 24) {
+        let x = buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16);
+        if (x & 0x800000) x -= 0x1000000;
+        v = x / 8388608;
+      } else if (format === 1 && bits === 32) v = dv.getInt32(pos, true) / 2147483648;
+      else throw new Error(`unsupported WAV format ${format} / ${bits} bit`);
+      chans[c][f] = v;
+    }
+  }
+  return {
+    sampleRate,
+    numberOfChannels: channels,
+    length: frames,
+    getChannelData: (c) => chans[c],
+  };
+}
+

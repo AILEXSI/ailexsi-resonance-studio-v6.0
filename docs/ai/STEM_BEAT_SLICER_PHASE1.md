@@ -2,6 +2,11 @@
 
 Modul: `src/ai-video/stemBeatSlicer.ts` (Helfer: `src/ai-video/stemBeatDsp.ts`).
 CLI: `node scripts/analyze-stem-wav.mjs <datei.wav> [--profile wan-2.1] [--bpm-hint N] [--full] [--out f.json]`.
+Das CLI liest ausschliesslich WAV (PCM 16/24/32 Bit oder IEEE Float 32 Bit).
+MP3, FLAC und andere Formate werden nicht dekodiert, es gibt keine Decoder
+Abhaengigkeit. Vor der Analyse mit ffmpeg nach WAV wandeln, zum Beispiel:
+`ffmpeg -i stem.mp3 -vn -c:a pcm_f32le stem.wav`. So wurden die echten Drum
+und Mix Testdateien analysiert. Audiodateien gehoeren nicht ins Repository.
 
 ## Zweck
 
@@ -61,13 +66,38 @@ Sortiert wird einmal, gesucht per Binaersuche (`lowerBound`, `upperBound`,
 Bei Wan begrenzt das Profil die Szenenlaenge auf 5.0625 s (Warnung
 `SCENE_MAX_CLAMPED_BY_PROFILE`). Eigene Profile koennen per Option uebergeben werden.
 
+## Eingabegrenzen
+
+`sampleRate` muss zwischen 8000 und 384000 liegen (einschliesslich). Die
+Audiodauer darf hoechstens 20 Minuten (1200 s) betragen. Werte ausserhalb
+liefern `INVALID_INPUT` mit `SAMPLE_RATE_OUT_OF_RANGE` bzw.
+`DURATION_OUT_OF_RANGE:...s`, und zwar bevor FFT oder andere grosse Puffer
+angelegt werden. Konstanten: `MIN_SAMPLE_RATE`, `MAX_SAMPLE_RATE`,
+`MAX_DURATION_SEC`.
+
+Der WAV Parser im CLI prueft den fmt Chunk vor jeder Kanalallokation: fmt
+Groesse mindestens 16 Byte, Format 1 (PCM) oder 3 (IEEE Float), Kanaele 1 bis
+32, Bits 16/24/32 (Float nur 32), sampleRate im Bereich oben, data Groesse ein
+Vielfaches der Framegroesse, Dauer hoechstens 20 Minuten. Ungueltige Dateien
+werfen einen klaren Fehler, kein RangeError durch falsche Allokation.
+
 ## Status und Warnungen
 
-`OK`, `EMPTY`, `INVALID_INPUT` (z. B. `INVALID_SAMPLE_RATE`, `NON_FINITE_SAMPLES:n`,
-`INVALID_PROFILE`), `TOO_SHORT` (kuerzer als minimale Szene, keine Szenen),
-`NO_RHYTHM` (keine Szenen, ausser `allowTimeBasedScenes`, dann Warnung
-`TIME_BASED_SCENES`). Weitere Warnungen: `BPM_LOW_CONFIDENCE` (unter 0.3),
-`DOWNBEAT_LOW_CONFIDENCE` (unter 0.1), `NON_MUSICAL_BOUNDARIES:n`, `SILENT_BUFFER`.
+`OK` (Analyse erfolgreich und Szenen geplant), `EMPTY`, `INVALID_INPUT`
+(z. B. `INVALID_SAMPLE_RATE`, `SAMPLE_RATE_OUT_OF_RANGE`,
+`DURATION_OUT_OF_RANGE:...s`, `NON_FINITE_SAMPLES:n`, `INVALID_PROFILE`),
+`TOO_SHORT` (kuerzer als minimale Szene, keine Szenen), `NO_RHYTHM` (keine
+Szenen, ausser `allowTimeBasedScenes`, dann Warnung `TIME_BASED_SCENES`),
+`SCENE_PLAN_INFEASIBLE` (Tempo oder Zeitraster erkannt, aber keine legale
+Partition in [effMin, effMax], Szenen leer). Typischer Fall fuer
+`SCENE_PLAN_INFEASIBLE`: Profil Wan 2.1 und Dauer im offenen Intervall
+(5.0625 s, 6 s), weil eine Szene laenger als 5.0625 s waere und zwei Szenen
+mindestens 6 s brauchen. Konsumenten sollen nicht nur `status === "OK"` als
+"Szenen vorhanden" lesen.
+
+Weitere Warnungen: `BPM_LOW_CONFIDENCE` (unter 0.3),
+`DOWNBEAT_LOW_CONFIDENCE` (unter 0.1), `NON_MUSICAL_BOUNDARIES:n`,
+`SILENT_BUFFER`, `SCENE_PLAN_INFEASIBLE`.
 
 ## Bekannte Grenzen Phase 1
 

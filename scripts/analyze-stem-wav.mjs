@@ -2,20 +2,25 @@
 /**
  * StemBeatSlicer CLI (Phase 1, no dependencies).
  *
- * Analyses a PCM WAV file (16/24/32 bit int or 32 bit float, any channel
- * count) with src/ai-video/stemBeatSlicer.ts and prints a JSON summary.
+ * Analyses a PCM or IEEE float WAV file (16/24/32 bit integer or 32 bit float,
+ * 1 to 32 channels, sampleRate 8000 to 384000, duration at most 20 minutes)
+ * with src/ai-video/stemBeatSlicer.ts and prints a JSON summary.
  * Needs Node >= 22.18 / 23.6 (built in TypeScript type stripping).
+ *
+ * The CLI accepts WAV only. It does not decode MP3, FLAC or any other format
+ * and adds no decoder dependency. Convert first, for example:
+ *   ffmpeg -i stem.mp3 -vn -c:a pcm_f32le stem.wav
+ * That is how the real drum stem and full mix tests were run.
  *
  * Usage:
  *   node scripts/analyze-stem-wav.mjs <file.wav> [--profile wan-2.1] [--bpm-hint 128]
  *        [--min-bpm 60] [--max-bpm 200] [--full] [--out result.json]
  *
- * Other formats (MP3, FLAC): convert first, e.g.
- *   ffmpeg -i stem.flac -c:a pcm_f32le stem.wav
  * Audio files never belong in the repository.
  */
 import { readFileSync, writeFileSync } from "node:fs";
-import { analyzeStemBuffer } from "../src/ai-video/stemBeatSlicer.ts";
+import { analyzeStemBuffer, parseWav } from "../src/ai-video/stemBeatSlicer.ts";
+export { parseWav };
 
 function parseArgs(argv) {
   const args = { file: null, profile: "wan-2.1", bpmHint: null, minBpm: 60, maxBpm: 200, full: false, out: null };
@@ -30,58 +35,6 @@ function parseArgs(argv) {
     else if (!args.file) args.file = a;
   }
   return args;
-}
-
-export function parseWav(buf) {
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const tag = (o) => String.fromCharCode(buf[o], buf[o + 1], buf[o + 2], buf[o + 3]);
-  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file");
-  let off = 12;
-  let fmt = null;
-  let data = null;
-  while (off + 8 <= buf.length) {
-    const id = tag(off);
-    let size = dv.getUint32(off + 4, true);
-    const body = off + 8;
-    if (id === "data" && (size === 0xffffffff || body + size > buf.length)) size = buf.length - body;
-    if (id === "fmt ") {
-      let format = dv.getUint16(body, true);
-      const channels = dv.getUint16(body + 2, true);
-      const sampleRate = dv.getUint32(body + 4, true);
-      const bits = dv.getUint16(body + 14, true);
-      if (format === 0xfffe && size >= 26) format = dv.getUint16(body + 24, true);
-      fmt = { format, channels, sampleRate, bits };
-    } else if (id === "data") {
-      data = { offset: body, size };
-    }
-    off = body + size + (size % 2);
-  }
-  if (!fmt || !data) throw new Error("missing fmt or data chunk");
-  const { format, channels, sampleRate, bits } = fmt;
-  const bytes = bits / 8;
-  const frames = Math.floor(data.size / (bytes * channels));
-  const chans = Array.from({ length: channels }, () => new Float32Array(frames));
-  for (let f = 0; f < frames; f++) {
-    for (let c = 0; c < channels; c++) {
-      const p = data.offset + (f * channels + c) * bytes;
-      let v;
-      if (format === 3 && bits === 32) v = dv.getFloat32(p, true);
-      else if (format === 1 && bits === 16) v = dv.getInt16(p, true) / 32768;
-      else if (format === 1 && bits === 24) {
-        let x = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16);
-        if (x & 0x800000) x -= 0x1000000;
-        v = x / 8388608;
-      } else if (format === 1 && bits === 32) v = dv.getInt32(p, true) / 2147483648;
-      else throw new Error(`unsupported WAV format ${format} / ${bits} bit`);
-      chans[c][f] = v;
-    }
-  }
-  return {
-    sampleRate,
-    numberOfChannels: channels,
-    length: frames,
-    getChannelData: (c) => chans[c],
-  };
 }
 
 function summarize(result, full) {

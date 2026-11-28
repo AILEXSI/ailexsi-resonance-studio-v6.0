@@ -7,6 +7,11 @@ import {
   detectOnsets,
   detectPeaks,
   frameCountFor,
+  MAX_DURATION_SEC,
+  MAX_SAMPLE_RATE,
+  MIN_SAMPLE_RATE,
+  mixToMono,
+  parseWav,
   validFrameCounts,
   VIDEO_MODEL_PROFILES,
   type AudioBufferLike,
@@ -14,7 +19,6 @@ import {
   type VideoModelProfile,
 } from "../../src/ai-video/stemBeatSlicer";
 import { lowerBound, nearestIndex, upperBound } from "../../src/ai-video/stemBeatDsp";
-
 // Synthetic, deterministic test signals. These are unit tests only; they do not
 // replace the real stem analysis documented in the PR.
 
@@ -434,7 +438,63 @@ describe("StemBeatSlicer: invalid, empty and short input", () => {
     expect(t.warnings).toContain("TIME_BASED_SCENES");
     expect(t.scenes.length).toBeGreaterThan(0);
     expect(t.scenes.every((s) => s.beatPosition === null)).toBe(true);
+    for (const sc of t.scenes) {
+      expect(sc.duration).toBeGreaterThanOrEqual(3 - 1e-9);
+      expect(sc.duration).toBeLessThanOrEqual(6 + 1e-9);
+    }
     expectScenesInsideAudio(t);
+  });
+
+  it("Wan duration in the (5.0625, 6) s band is SCENE_PLAN_INFEASIBLE, not OK", () => {
+    for (const dur of [5.1, 5.2, 5.5, 5.9]) {
+      const sig = kickTrain({ bpm: 120, duration: dur });
+      expect(sig.duration).toBeGreaterThan(5.0625);
+      expect(sig.duration).toBeLessThan(6);
+      const r = analyzeStemSamples(sig.samples, SR, { modelProfile: "wan-2.1" });
+      expect(r.status).toBe("SCENE_PLAN_INFEASIBLE");
+      expect(r.status).not.toBe("OK");
+      expect(r.scenes).toEqual([]);
+      expect(r.warnings).toContain("SCENE_PLAN_INFEASIBLE");
+    }
+    const silent = new Float32Array(Math.round(5.5 * SR));
+    const t = analyzeStemSamples(silent, SR, { allowTimeBasedScenes: true, modelProfile: "wan-2.1" });
+    expect(t.status).toBe("SCENE_PLAN_INFEASIBLE");
+    expect(t.scenes).toEqual([]);
+    expect(t.warnings).toContain("SCENE_PLAN_INFEASIBLE");
+  });
+
+  it("sampleRate outside 8000..384000 is INVALID_INPUT before analysis", () => {
+    const samples = kickTrain({ bpm: 120, duration: 4 }).samples;
+    for (const sr of [1, 7999, 384001, 4e9]) {
+      const r = analyzeStemSamples(samples, sr);
+      expect(r.status).toBe("INVALID_INPUT");
+      expect(r.warnings).toContain("SAMPLE_RATE_OUT_OF_RANGE");
+      expect(r.scenes).toEqual([]);
+      expect(r.onsets).toEqual([]);
+    }
+    const lo = analyzeStemSamples(kickTrain({ bpm: 120, duration: 8, sr: MIN_SAMPLE_RATE }).samples, MIN_SAMPLE_RATE, {
+      modelProfile: "generic-24",
+    });
+    expect(lo.status).not.toBe("INVALID_INPUT");
+    expect(lo.warnings).not.toContain("SAMPLE_RATE_OUT_OF_RANGE");
+    const hi = analyzeStemSamples(new Float32Array(MAX_SAMPLE_RATE), MAX_SAMPLE_RATE);
+    expect(hi.status).toBe("TOO_SHORT");
+    expect(hi.warnings).not.toContain("SAMPLE_RATE_OUT_OF_RANGE");
+  });
+
+  it("duration above 20 minutes is INVALID_INPUT before FFT allocation", () => {
+    const sr = MIN_SAMPLE_RATE;
+    const tooLong = new Float32Array(Math.floor(MAX_DURATION_SEC * sr) + 1);
+    const t0 = Date.now();
+    const r = analyzeStemSamples(tooLong, sr);
+    const ms = Date.now() - t0;
+    expect(r.status).toBe("INVALID_INPUT");
+    expect(r.warnings.some((w) => w.startsWith("DURATION_OUT_OF_RANGE"))).toBe(true);
+    expect(r.scenes).toEqual([]);
+    expect(r.onsets).toEqual([]);
+    expect(r.analysis.frameSize).toBe(0);
+    // Must reject before the envelope walk (a 20 min FFT would take seconds).
+    expect(ms).toBeLessThan(500);
   });
 });
 
@@ -447,33 +507,212 @@ describe("StemBeatSlicer: determinism and wrappers", () => {
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 
-  it("analyzeStemBuffer mixes channels to mono", () => {
+  it("analyzeStemBuffer averages genuinely different channels to mono", () => {
     const sig = kickTrain({ bpm: 128, duration: 12 });
-    const stereo: AudioBufferLike = {
+    const silent = new Float32Array(sig.samples.length);
+    const half = new Float32Array(sig.samples.length);
+    const inverted = new Float32Array(sig.samples.length);
+    for (let i = 0; i < sig.samples.length; i++) {
+      half[i] = sig.samples[i] * 0.5;
+      inverted[i] = -sig.samples[i];
+    }
+    const leftOnly: AudioBufferLike = {
       sampleRate: SR,
       numberOfChannels: 2,
       length: sig.samples.length,
-      getChannelData: () => sig.samples,
+      getChannelData: (c) => (c === 0 ? sig.samples : silent),
     };
-    const viaBuffer = analyzeStemBuffer(stereo);
-    const direct = analyzeStemSamples(sig.samples, SR);
-    expect(JSON.stringify(viaBuffer)).toBe(JSON.stringify(direct));
+    const mixed = mixToMono(leftOnly);
+    expect(mixed.length).toBe(sig.samples.length);
+    for (let i = 0; i < mixed.length; i++) expect(mixed[i]).toBeCloseTo(sig.samples[i] / 2, 7);
+
+    const viaLeft = analyzeStemBuffer(leftOnly, { modelProfile: "generic-24" });
+    const viaHalf = analyzeStemSamples(half, SR, { modelProfile: "generic-24" });
+    expect(JSON.stringify(viaLeft)).toBe(JSON.stringify(viaHalf));
+
+    const cancel: AudioBufferLike = {
+      sampleRate: SR,
+      numberOfChannels: 2,
+      length: sig.samples.length,
+      getChannelData: (c) => (c === 0 ? sig.samples : inverted),
+    };
+    const cancelled = mixToMono(cancel);
+    for (let i = 0; i < cancelled.length; i++) expect(cancelled[i]).toBeCloseTo(0, 7);
+    const viaCancel = analyzeStemBuffer(cancel);
+    expect(viaCancel.warnings).toContain("SILENT_BUFFER");
+    expect(viaCancel.status).toBe("NO_RHYTHM");
+    expect(viaCancel.scenes).toEqual([]);
   });
 
   it("decodeAndAnalyzeStem rejects clearly when no OfflineAudioContext exists", async () => {
     await expect(decodeAndAnalyzeStem(new ArrayBuffer(8))).rejects.toThrow("STEM_DECODE_UNAVAILABLE");
   });
 
-  it("decodeAndAnalyzeStem decodes through an injected OfflineAudioContext", async () => {
+  it("decodeAndAnalyzeStem analyses the AudioBuffer that decodeAudioData returns from the given bytes", async () => {
     const sig = kickTrain({ bpm: 120, duration: 8 });
+    const wav = buildFloatWav([sig.samples], SR);
     class FakeCtx {
       constructor(_c: number, _l: number, _sr: number) {}
-      async decodeAudioData(): Promise<AudioBufferLike> {
-        return { sampleRate: SR, numberOfChannels: 1, length: sig.samples.length, getChannelData: () => sig.samples };
+      async decodeAudioData(data: ArrayBuffer): Promise<AudioBufferLike> {
+        return parseWav(new Uint8Array(data));
       }
     }
-    const r = await decodeAndAnalyzeStem(new ArrayBuffer(8), {}, SR, FakeCtx);
+    const encoded = new ArrayBuffer(wav.byteLength);
+    new Uint8Array(encoded).set(wav);
+    const r = await decodeAndAnalyzeStem(encoded, {}, SR, FakeCtx);
+    const direct = analyzeStemSamples(sig.samples, SR);
     expect(r.status).toBe("OK");
-    expect(Math.abs((r.bpm as number) - 120)).toBeLessThan(0.5);
+    expect(direct.status).toBe("OK");
+    expect(r.bpm).toBe(direct.bpm);
+    expect(JSON.stringify(r.scenes)).toBe(JSON.stringify(direct.scenes));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CLI WAV parser (no extra deps: parseWav is exported from the script)
+// ---------------------------------------------------------------------------
+
+function writeAscii(view: DataView, offset: number, text: string): void {
+  for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+}
+
+function buildWav(opts: {
+  channels: Float32Array[];
+  sampleRate: number;
+  format?: 1 | 3;
+  bits?: 16 | 24 | 32;
+  fmtSize?: number;
+  channelsHeader?: number;
+  bitsHeader?: number;
+  formatHeader?: number;
+  sampleRateHeader?: number;
+  dataSize?: number;
+  truncateFmt?: boolean;
+}): Uint8Array {
+  const channels = opts.channels;
+  const ch = channels.length;
+  const frames = channels[0]?.length ?? 0;
+  const format = opts.format ?? 3;
+  const bits = opts.bits ?? 32;
+  const bytes = bits / 8;
+  const dataSize = opts.dataSize ?? frames * ch * bytes;
+  const fmtSize = opts.fmtSize ?? 16;
+  const body = 12 + 8 + fmtSize + (fmtSize % 2) + 8 + dataSize;
+  const buf = new Uint8Array(8 + Math.max(body, 44));
+  const dv = new DataView(buf.buffer);
+  writeAscii(dv, 0, "RIFF");
+  dv.setUint32(4, buf.length - 8, true);
+  writeAscii(dv, 8, "WAVE");
+  writeAscii(dv, 12, "fmt ");
+  dv.setUint32(16, fmtSize, true);
+  if (!opts.truncateFmt && fmtSize >= 16 && 20 + 16 <= buf.length) {
+    dv.setUint16(20, opts.formatHeader ?? format, true);
+    dv.setUint16(22, opts.channelsHeader ?? ch, true);
+    dv.setUint32(24, opts.sampleRateHeader ?? opts.sampleRate, true);
+    const block = ((opts.channelsHeader ?? ch) * (opts.bitsHeader ?? bits)) / 8;
+    dv.setUint32(28, opts.sampleRate * (Number.isFinite(block) ? block : 0), true);
+    dv.setUint16(32, Number.isFinite(block) ? block : 0, true);
+    dv.setUint16(34, opts.bitsHeader ?? bits, true);
+  }
+  const dataOff = 20 + fmtSize + (fmtSize % 2);
+  writeAscii(dv, dataOff, "data");
+  dv.setUint32(dataOff + 4, dataSize, true);
+  const payload = dataOff + 8;
+  if (opts.dataSize === undefined && format === 3 && bits === 32) {
+    for (let f = 0; f < frames; f++) {
+      for (let c = 0; c < ch; c++) dv.setFloat32(payload + (f * ch + c) * 4, channels[c][f], true);
+    }
+  } else if (opts.dataSize === undefined && format === 1 && bits === 16) {
+    for (let f = 0; f < frames; f++) {
+      for (let c = 0; c < ch; c++) {
+        const v = Math.max(-1, Math.min(1, channels[c][f]));
+        dv.setInt16(payload + (f * ch + c) * 2, Math.round(v * 32767), true);
+      }
+    }
+  }
+  return buf;
+}
+
+function buildFloatWav(channels: Float32Array[], sampleRate: number): Uint8Array {
+  return buildWav({ channels, sampleRate, format: 3, bits: 32 });
+}
+
+describe("parseWav (CLI, no extra decoder)", () => {
+  it("parses a valid 32 bit float WAV and round trips samples", () => {
+    const left = new Float32Array([0, 0.25, -0.5, 1]);
+    const right = new Float32Array([0.5, 0, -1, 0.125]);
+    const buf = parseWav(buildFloatWav([left, right], 48000));
+    expect(buf.sampleRate).toBe(48000);
+    expect(buf.numberOfChannels).toBe(2);
+    expect(buf.length).toBe(4);
+    expect(Array.from(buf.getChannelData(0))).toEqual(Array.from(left));
+    expect(Array.from(buf.getChannelData(1))).toEqual(Array.from(right));
+  });
+
+  it("parses 16 bit PCM WAV", () => {
+    const mono = new Float32Array([0, 0.5, -0.5]);
+    const parsed = parseWav(buildWav({ channels: [mono], sampleRate: 44100, format: 1, bits: 16 }));
+    expect(parsed.sampleRate).toBe(44100);
+    expect(parsed.numberOfChannels).toBe(1);
+    expect(parsed.getChannelData(0)[1]).toBeCloseTo(0.5, 3);
+  });
+
+  it("rejects non WAV bytes cleanly", () => {
+    expect(() => parseWav(new Uint8Array([1, 2, 3]))).toThrow(/not a RIFF\/WAVE/);
+    const mp3ish = new Uint8Array(32);
+    mp3ish[0] = 0xff;
+    mp3ish[1] = 0xfb;
+    expect(() => parseWav(mp3ish)).toThrow(/not a RIFF\/WAVE/);
+  });
+
+  it("rejects a short or truncated fmt chunk before allocation", () => {
+    expect(() => parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, fmtSize: 8 }))).toThrow(
+      /fmt chunk too short/,
+    );
+    // RIFF/WAVE plus a fmt chunk that claims 16 bytes but only 4 payload bytes follow.
+    const truncated = new Uint8Array(24);
+    const dv = new DataView(truncated.buffer);
+    for (const [i, ch] of [..."RIFF"].entries()) truncated[i] = ch.charCodeAt(0);
+    dv.setUint32(4, 16, true);
+    for (const [i, ch] of [..."WAVE"].entries()) truncated[8 + i] = ch.charCodeAt(0);
+    for (const [i, ch] of [..."fmt "].entries()) truncated[12 + i] = ch.charCodeAt(0);
+    dv.setUint32(16, 16, true);
+    expect(() => parseWav(truncated)).toThrow(/truncated fmt chunk/);
+  });
+
+  it("rejects unsupported format and inconsistent float bit depth", () => {
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, formatHeader: 2 })),
+    ).toThrow(/unsupported WAV format 2/);
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, formatHeader: 3, bitsHeader: 16 })),
+    ).toThrow(/IEEE float WAV must be 32 bit/);
+  });
+
+  it("rejects channel count and bit depth outside the allowed set", () => {
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, channelsHeader: 0 })),
+    ).toThrow(/invalid channel count 0/);
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, channelsHeader: 33 })),
+    ).toThrow(/invalid channel count 33/);
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, format: 1, bits: 16, bitsHeader: 8 })),
+    ).toThrow(/unsupported PCM bit depth 8/);
+  });
+
+  it("rejects sampleRate outside 8000..384000", () => {
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, sampleRateHeader: 7999 })),
+    ).toThrow(/sample rate out of range: 7999/);
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, sampleRateHeader: 384001 })),
+    ).toThrow(/sample rate out of range: 384001/);
+  });
+
+  it("rejects a data chunk whose size is not a multiple of the frame size", () => {
+    expect(() =>
+      parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, format: 3, bits: 32, dataSize: 5 })),
+    ).toThrow(/not a multiple of the frame size/);
   });
 });
