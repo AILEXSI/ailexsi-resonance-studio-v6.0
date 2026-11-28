@@ -70,6 +70,7 @@ import { Mixer, type MixPeaks } from "../ui/mixer/Mixer";
 import { ProjectFilePanel } from "../ui/project-file/ProjectFilePanel";
 import { Toolbar } from "../ui/toolbar/Toolbar";
 import { ShortcutsOverlay } from "../ui/shortcuts/ShortcutsOverlay";
+import { BeatSlicerLab } from "../ui/beat-slicer-lab/BeatSlicerLab";
 import { ExportDialog } from "../ui/export/ExportDialog";
 import {
   applyFit,
@@ -190,6 +191,9 @@ export function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsOpenRef = useRef(false);
   shortcutsOpenRef.current = shortcutsOpen;
+  const [beatLabOpen, setBeatLabOpen] = useState(false);
+  const beatLabOpenRef = useRef(false);
+  beatLabOpenRef.current = beatLabOpen;
   const layoutStore = browserLayoutStorage();
   const [mixerCollapsed, setMixerCollapsed] = useState(() => loadMixerCollapsed(layoutStore));
   const [inspectorCollapsed, setInspectorCollapsed] = useState(() => loadInspectorCollapsed(layoutStore));
@@ -428,6 +432,14 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Beat-Slicer Lab overlay: editor shortcuts stay off while it is open.
+      if (beatLabOpenRef.current) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setBeatLabOpen(false);
+        }
+        return;
+      }
       if (e.key === "Escape" && projectPanelOpenRef.current) {
         e.preventDefault();
         setProjectPanelOpen(false);
@@ -1424,6 +1436,7 @@ export function App() {
         projectName={session.project.name}
         projectDirty={isProjectDirty(session)}
         onRenameProject={(name) => runCommand({ type: "renameProject", name })}
+        onOpenBeatLab={() => setBeatLabOpen(true)}
       />
       <input
         type="file"
@@ -1852,6 +1865,7 @@ export function App() {
       />
 
       <ShortcutsOverlay open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <BeatSlicerLab open={beatLabOpen} onClose={() => setBeatLabOpen(false)} />
 
       <footer className="status" data-testid="status">
         <span>{session.status}</span>

@@ -1,0 +1,554 @@
+/**
+ * Beat-Slicer Lab: isolated test page for the StemBeatSlicer (PR #26).
+ *
+ * Opens as an overlay from the toolbar. Stems are loaded with a browser file
+ * input and decoded in the webview (Web Audio). Nothing is persisted into the
+ * project, no Tauri commands, no clip management.
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { StemBeatSlicerResult } from "../../ai-video/stemBeatSlicer.ts";
+import {
+  DEFAULT_BASS_OFFSET_MS,
+  DEFAULT_LAB_PROFILE,
+  LAB_PROFILES,
+  MAX_BASS_OFFSET_MS,
+  STEM_ROLES,
+  STEM_ROLE_LABELS,
+  buildClickEvents,
+  buildDisplayMarkers,
+  buildSceneRows,
+  computeWaveformPeaks,
+  createAnalysisCache,
+  formatTime,
+  guessStemRole,
+  rangeInView,
+  runLabPipelineAsync,
+  scheduleClicks,
+  validateStems,
+  viewWindow,
+  type LabStem,
+  type MarkerMode,
+  type StemRole,
+} from "./labModel.ts";
+import {
+  createLabPlayer,
+  decodeStemFile,
+  type LabAudioContextFactory,
+  type LabPlayer,
+  type StemDecoder,
+} from "./labAudio.ts";
+import "./beat-slicer-lab.css";
+
+export interface BeatSlicerLabProps {
+  open: boolean;
+  onClose?: () => void;
+  /** Injectable for tests; default decodes with Web Audio in the webview. */
+  decode?: StemDecoder;
+  /** Injectable for tests; default creates a browser AudioContext on first play. */
+  audioContextFactory?: LabAudioContextFactory;
+  /** Injectable for tests; default yields with setTimeout(0) before the analysis. */
+  schedule?: (fn: () => void) => void;
+}
+
+const WAVE_BINS = 1200;
+const VB_W = 1000;
+const VB_H = 120;
+
+const VIEW_SPANS: readonly { id: string; label: string; span: number | null }[] = [
+  { id: "all", label: "Gesamt", span: null },
+  { id: "60", label: "60 s", span: 60 },
+  { id: "20", label: "20 s", span: 20 },
+  { id: "8", label: "8 s", span: 8 },
+];
+
+let stemSeq = 0;
+
+export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, schedule }: BeatSlicerLabProps) {
+  if (!open) return null;
+  return <BeatSlicerLabBody onClose={onClose} decode={decode} audioContextFactory={audioContextFactory} schedule={schedule} />;
+}
+
+function BeatSlicerLabBody({
+  onClose,
+  decode,
+  audioContextFactory,
+  schedule,
+}: Omit<BeatSlicerLabProps, "open"> & { decode: StemDecoder }) {
+  const [stems, setStems] = useState<LabStem[]>([]);
+  const [profileId, setProfileId] = useState(DEFAULT_LAB_PROFILE);
+  const [result, setResult] = useState<StemBeatSlicerResult | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [mode, setMode] = useState<MarkerMode>("transient");
+  const [offsetMs, setOffsetMs] = useState(DEFAULT_BASS_OFFSET_MS);
+  const [clickCuts, setClickCuts] = useState(true);
+  const [clickDownbeats, setClickDownbeats] = useState(false);
+  const [playhead, setPlayhead] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [viewId, setViewId] = useState("all");
+
+  const cacheRef = useRef(createAnalysisCache());
+  const playerRef = useRef<LabPlayer | null>(null);
+  const runIdRef = useRef(0);
+
+  const validation = useMemo(() => validateStems(stems), [stems]);
+  const drums = validation.drums;
+
+  useEffect(() => {
+    return () => {
+      playerRef.current?.dispose();
+      playerRef.current = null;
+    };
+  }, []);
+
+  const addFiles = useCallback(
+    (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      const added: LabStem[] = list.map((f) => ({
+        id: `stem-${++stemSeq}`,
+        name: f.name,
+        role: guessStemRole(f.name),
+        status: "decoding",
+        buffer: null,
+        error: null,
+        inMix: false,
+      }));
+      setStems((s) => [...s, ...added]);
+      list.forEach((file, i) => {
+        const id = added[i].id;
+        decode(file).then(
+          (buffer) => setStems((s) => s.map((x) => (x.id === id ? { ...x, status: "ready", buffer } : x))),
+          (err: unknown) =>
+            setStems((s) =>
+              s.map((x) => (x.id === id ? { ...x, status: "error", error: err instanceof Error ? err.message : String(err) } : x)),
+            ),
+        );
+      });
+    },
+    [decode],
+  );
+
+  const stopPlayback = useCallback(() => {
+    playerRef.current?.stop();
+    setPlaying(false);
+  }, []);
+
+  const analyze = useCallback(
+    (pid: string) => {
+      if (!drums || !drums.buffer) return;
+      const cached = cacheRef.current.get(drums.id, pid);
+      if (cached) {
+        setResult(cached);
+        setAnalysisError(null);
+        return;
+      }
+      const runId = ++runIdRef.current;
+      const stemId = drums.id;
+      setAnalyzing(true);
+      setAnalysisError(null);
+      runLabPipelineAsync(drums.buffer, pid, schedule).then(
+        (r) => {
+          cacheRef.current.set(stemId, pid, r);
+          if (runIdRef.current !== runId) return;
+          setResult(r);
+          setAnalyzing(false);
+        },
+        (err: unknown) => {
+          if (runIdRef.current !== runId) return;
+          setAnalysisError(err instanceof Error ? err.message : String(err));
+          setAnalyzing(false);
+        },
+      );
+    },
+    [drums, schedule],
+  );
+
+  // A different drums stem invalidates the shown result.
+  const drumsId = drums?.id ?? null;
+  useEffect(() => {
+    setResult((r) => (r && drumsId ? r : null));
+    if (!drumsId) cacheRef.current.clear();
+  }, [drumsId]);
+
+  const setRole = (id: string, role: StemRole) => {
+    stopPlayback();
+    cacheRef.current.clear();
+    setResult(null);
+    setStems((s) => s.map((x) => (x.id === id ? { ...x, role } : x)));
+  };
+  const removeStem = (id: string) => {
+    stopPlayback();
+    setStems((s) => s.filter((x) => x.id !== id));
+    if (drums?.id === id) {
+      cacheRef.current.clear();
+      setResult(null);
+    }
+  };
+  const toggleMix = (id: string) => setStems((s) => s.map((x) => (x.id === id ? { ...x, inMix: !x.inMix } : x)));
+
+  const changeProfile = (pid: string) => {
+    setProfileId(pid);
+    if (result) {
+      stopPlayback();
+      analyze(pid);
+    }
+  };
+
+  const markers = useMemo(() => (result ? buildDisplayMarkers(result, mode, offsetMs) : null), [result, mode, offsetMs]);
+  const rows = useMemo(() => (result ? buildSceneRows(result, mode, offsetMs) : []), [result, mode, offsetMs]);
+  const peaks = useMemo(() => (drums?.buffer ? computeWaveformPeaks(drums.buffer, WAVE_BINS) : null), [drums]);
+  const duration = result?.duration ?? peaks?.duration ?? 0;
+
+  const span = VIEW_SPANS.find((v) => v.id === viewId)?.span ?? null;
+  const view = viewWindow(duration, span, playhead);
+  const xOf = (t: number) => ((t - view.start) / Math.max(1e-9, view.end - view.start)) * VB_W;
+
+  // Playhead animation while playing.
+  useEffect(() => {
+    if (!playing) return;
+    let handle = 0;
+    const raf: (cb: () => void) => number =
+      typeof window.requestAnimationFrame === "function" ? (cb) => window.requestAnimationFrame(cb) : (cb) => window.setTimeout(cb, 33);
+    const caf: (h: number) => void =
+      typeof window.cancelAnimationFrame === "function" ? (h) => window.cancelAnimationFrame(h) : (h) => window.clearTimeout(h);
+    const tick = () => {
+      const pos = playerRef.current?.position();
+      if (pos === null || pos === undefined) return;
+      if (pos >= duration) {
+        playerRef.current?.stop();
+        setPlaying(false);
+        setPlayhead(duration);
+        return;
+      }
+      setPlayhead(pos);
+      handle = raf(tick);
+    };
+    handle = raf(tick);
+    return () => caf(handle);
+  }, [playing, duration]);
+
+  const startPlayback = (from: number) => {
+    if (!drums?.buffer) return;
+    try {
+      if (!playerRef.current) playerRef.current = createLabPlayer(audioContextFactory);
+      const buffers = [drums.buffer, ...stems.filter((s) => s.id !== drums.id && s.inMix && s.buffer).map((s) => s.buffer!)];
+      const events = markers ? buildClickEvents(markers, { cuts: clickCuts, downbeats: clickDownbeats }) : [];
+      playerRef.current.play(buffers, from, (ctxStart) => scheduleClicks(events, from, ctxStart));
+      setPlayhead(from);
+      setPlaying(true);
+    } catch (err) {
+      setAnalysisError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Click / marker settings change while playing: restart at the current position.
+  const restartRef = useRef(false);
+  useEffect(() => {
+    if (!restartRef.current) {
+      restartRef.current = true;
+      return;
+    }
+    if (playing) {
+      const pos = playerRef.current?.position() ?? playhead;
+      startPlayback(pos);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clickCuts, clickDownbeats, mode, offsetMs]);
+
+  const seek = (t: number) => {
+    const clamped = Math.max(0, Math.min(duration, t));
+    if (playing) startPlayback(clamped);
+    else setPlayhead(clamped);
+  };
+
+  const onWaveClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!(rect.width > 0)) return;
+    seek(view.start + ((e.clientX - rect.left) / rect.width) * (view.end - view.start));
+  };
+
+  const wavePath = useMemo(() => {
+    if (!peaks || !(peaks.duration > 0)) return "";
+    const n = peaks.min.length;
+    const i0 = Math.max(0, Math.floor((view.start / peaks.duration) * n));
+    const i1 = Math.min(n, Math.ceil((view.end / peaks.duration) * n));
+    const mid = VB_H / 2;
+    const parts: string[] = [];
+    for (let i = i0; i < i1; i++) {
+      const t = ((i + 0.5) / n) * peaks.duration;
+      const x = ((t - view.start) / (view.end - view.start)) * VB_W;
+      parts.push(`M${x.toFixed(2)} ${(mid - peaks.max[i] * mid).toFixed(2)}V${(mid - peaks.min[i] * mid).toFixed(2)}`);
+    }
+    return parts.join("");
+  }, [peaks, view.start, view.end]);
+
+  const beatLines: { x: number; down: boolean; key: number }[] = [];
+  const cutLines: { x: number; key: number }[] = [];
+  if (markers) {
+    const [b0, b1] = rangeInView(markers.beatTimes, view.start, view.end);
+    for (let i = b0; i < b1; i++) beatLines.push({ x: xOf(markers.beats[i].time), down: markers.beats[i].isDownbeat, key: i });
+    const cutTimes = markers.cuts.map((c) => c.time);
+    const [c0, c1] = rangeInView(cutTimes, view.start, view.end);
+    for (let i = c0; i < c1; i++) cutLines.push({ x: xOf(markers.cuts[i].time), key: markers.cuts[i].sceneIndex });
+  }
+  const bar1Visible = markers?.bar1 && markers.bar1.time >= view.start && markers.bar1.time <= view.end;
+
+  return (
+    <div className="beat-lab-overlay" data-testid="beat-lab">
+      <div className="beat-lab-card" role="dialog" aria-label="Beat-Slicer Labor" aria-modal="true">
+        <header className="beat-lab-head">
+          <div>
+            <h2>Beat-Slicer Labor</h2>
+            <p>Testseite fuer den StemBeatSlicer. Daten bleiben nur im Speicher und werden nicht ins Projekt geschrieben.</p>
+          </div>
+          <button type="button" className="beat-lab-close" data-testid="beat-lab-close" aria-label="Schliessen" onClick={() => onClose?.()}>
+            ×
+          </button>
+        </header>
+
+        <section className="beat-lab-section" data-testid="beat-lab-stems">
+          <div className="beat-lab-row">
+            <label className="beat-lab-file">
+              Stems importieren
+              <input
+                type="file"
+                accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a"
+                multiple
+                data-testid="beat-lab-input"
+                onChange={(e) => {
+                  if (e.target.files) addFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+            <span className={validation.ok ? "beat-lab-ok" : "beat-lab-warn"} data-testid="beat-lab-validation" data-code={validation.code}>
+              {validation.message}
+            </span>
+          </div>
+          {stems.length > 0 ? (
+            <table className="beat-lab-stem-table">
+              <thead>
+                <tr>
+                  <th>Datei</th>
+                  <th>Rolle</th>
+                  <th>Status</th>
+                  <th>Im Mix</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {stems.map((s) => (
+                  <tr key={s.id} data-testid="beat-lab-stem" data-role={s.role}>
+                    <td className="beat-lab-name" title={s.name}>
+                      {s.name}
+                    </td>
+                    <td>
+                      <select aria-label={`Rolle ${s.name}`} data-testid="beat-lab-role" value={s.role} onChange={(e) => setRole(s.id, e.target.value as StemRole)}>
+                        {STEM_ROLES.map((r) => (
+                          <option key={r} value={r}>
+                            {STEM_ROLE_LABELS[r]}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td>
+                      {s.status === "decoding"
+                        ? "dekodiert ..."
+                        : s.status === "error"
+                          ? `Fehler: ${s.error ?? ""}`
+                          : `${(s.buffer!.length / s.buffer!.sampleRate).toFixed(2)} s, ${s.buffer!.sampleRate} Hz`}
+                    </td>
+                    <td>
+                      {s.role === "drums" ? (
+                        "immer"
+                      ) : (
+                        <input type="checkbox" aria-label={`Im Mix ${s.name}`} checked={s.inMix} disabled={s.status !== "ready"} onChange={() => toggleMix(s.id)} />
+                      )}
+                    </td>
+                    <td>
+                      <button type="button" onClick={() => removeStem(s.id)}>
+                        Entfernen
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : null}
+        </section>
+
+        <section className="beat-lab-section beat-lab-controls">
+          <label>
+            Profil{" "}
+            <select data-testid="beat-lab-profile" value={profileId} onChange={(e) => changeProfile(e.target.value)}>
+              {LAB_PROFILES.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="button" className="primary" data-testid="beat-lab-analyze" disabled={!validation.ok || analyzing} onClick={() => analyze(profileId)}>
+            {analyzing ? "Analyse laeuft ..." : "Analysieren"}
+          </button>
+          <fieldset className="beat-lab-mode">
+            <legend>Marker</legend>
+            <label>
+              <input type="radio" name="beat-lab-mode" data-testid="beat-lab-mode-transient" checked={mode === "transient"} onChange={() => setMode("transient")} />
+              Transient
+            </label>
+            <label>
+              <input type="radio" name="beat-lab-mode" data-testid="beat-lab-mode-bass" checked={mode === "bass"} onChange={() => setMode("bass")} />
+              Bass-Koerper
+            </label>
+            <label title="Gemessener Versatz Transient zu Bass-Koerper am echten Drum-Stem (PR #26): 54 ms">
+              +
+              <input
+                type="number"
+                data-testid="beat-lab-offset"
+                min={-MAX_BASS_OFFSET_MS}
+                max={MAX_BASS_OFFSET_MS}
+                step={1}
+                value={offsetMs}
+                onChange={(e) => setOffsetMs(Number(e.target.value))}
+              />{" "}
+              ms
+            </label>
+          </fieldset>
+          <label>
+            <input type="checkbox" data-testid="beat-lab-click-cuts" checked={clickCuts} onChange={(e) => setClickCuts(e.target.checked)} />
+            Klick auf Schnitte
+          </label>
+          <label>
+            <input type="checkbox" data-testid="beat-lab-click-downbeats" checked={clickDownbeats} onChange={(e) => setClickDownbeats(e.target.checked)} />
+            Klick auf Downbeats
+          </label>
+        </section>
+
+        {analysisError ? (
+          <p className="beat-lab-warn" data-testid="beat-lab-error">
+            Fehler: {analysisError}
+          </p>
+        ) : null}
+
+        {result ? (
+          <section className="beat-lab-section beat-lab-stats" data-testid="beat-lab-stats">
+            <span data-testid="beat-lab-bpm">BPM {result.bpm !== null ? result.bpm.toFixed(2) : "keine"}</span>
+            <span>BPM Konfidenz {result.bpmConfidence.toFixed(3)}</span>
+            <span>Downbeat Konfidenz {result.downbeatConfidence.toFixed(3)}</span>
+            <span>Status {result.status}</span>
+            <span>
+              {result.beats.length} Beats, {result.downbeats.length} Downbeats, {result.scenes.length} Szenen
+            </span>
+            <span>
+              Profil {result.profile.label} ({result.profile.fps} fps)
+            </span>
+            {result.warnings.length > 0 ? (
+              <ul className="beat-lab-warnings" data-testid="beat-lab-warnings">
+                {result.warnings.map((w) => (
+                  <li key={w}>{w}</li>
+                ))}
+              </ul>
+            ) : null}
+          </section>
+        ) : null}
+
+        {drums?.buffer ? (
+          <section className="beat-lab-section">
+            <div className="beat-lab-row">
+              <button type="button" data-testid="beat-lab-play" onClick={() => (playing ? stopPlayback() : startPlayback(playhead))}>
+                {playing ? "Stopp" : "Abspielen"}
+              </button>
+              <button type="button" onClick={() => seek(0)}>
+                Zum Anfang
+              </button>
+              {markers?.bar1 ? (
+                <button type="button" data-testid="beat-lab-goto-bar1" onClick={() => seek(markers.bar1!.time)}>
+                  Zu Takt 1
+                </button>
+              ) : null}
+              <span className="beat-lab-time" data-testid="beat-lab-playhead">
+                {formatTime(playhead)} / {formatTime(duration)}
+              </span>
+              <label>
+                Ansicht{" "}
+                <select data-testid="beat-lab-view" value={viewId} onChange={(e) => setViewId(e.target.value)}>
+                  {VIEW_SPANS.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="beat-lab-wave" data-testid="beat-lab-wave" onClick={onWaveClick}>
+              <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="none" width="100%" height="100%">
+                <path d={wavePath} className="beat-lab-wave-path" />
+                {beatLines.map((b) => (
+                  <line
+                    key={`b${b.key}`}
+                    x1={b.x}
+                    x2={b.x}
+                    y1={b.down ? 0 : VB_H * 0.7}
+                    y2={VB_H}
+                    className={b.down ? "beat-lab-downbeat" : "beat-lab-beat"}
+                    data-testid={b.down ? "beat-lab-downbeat" : "beat-lab-beat"}
+                  />
+                ))}
+                {cutLines.map((c) => (
+                  <line key={`c${c.key}`} x1={c.x} x2={c.x} y1={0} y2={VB_H} className="beat-lab-cut" data-testid="beat-lab-cut" />
+                ))}
+                {bar1Visible ? <line x1={xOf(markers!.bar1!.time)} x2={xOf(markers!.bar1!.time)} y1={0} y2={VB_H} className="beat-lab-bar1-line" /> : null}
+                <line x1={xOf(playhead)} x2={xOf(playhead)} y1={0} y2={VB_H} className="beat-lab-playhead" data-testid="beat-lab-playhead-line" />
+              </svg>
+              {bar1Visible ? (
+                <span className="beat-lab-bar1" data-testid="beat-lab-bar1" style={{ left: `${(xOf(markers!.bar1!.time) / VB_W) * 100}%` }}>
+                  Takt 1
+                </span>
+              ) : null}
+            </div>
+            <p className="beat-lab-legend">
+              Grau: Beat. Gelb: Downbeat. Rot: Szenenschnitt. Gruen: Takt 1. Weiss: Abspielposition.
+              {mode === "bass" ? ` Anzeige um +${offsetMs} ms verschoben (Bass-Koerper), Analyse unveraendert.` : ""}
+            </p>
+          </section>
+        ) : null}
+
+        {result ? (
+          <section className="beat-lab-section beat-lab-scenes">
+            <table data-testid="beat-lab-scenes">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Start</th>
+                  <th>Ende</th>
+                  <th>Dauer</th>
+                  <th>Frames</th>
+                  <th>Rest</th>
+                  <th>Energie</th>
+                  <th>Takt / Schlag</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.index} data-testid="beat-lab-scene-row" onClick={() => seek(r.displayStart)} className="beat-lab-scene-row">
+                    <td>{r.index + 1}</td>
+                    <td>{formatTime(r.startTime)}</td>
+                    <td>{formatTime(r.endTime)}</td>
+                    <td>{r.duration.toFixed(3)} s</td>
+                    <td>{r.frameCount}</td>
+                    <td>{r.frameResidual.toFixed(3)} s</td>
+                    <td>{r.energy.toFixed(2)}</td>
+                    <td>{r.barLabel}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        ) : null}
+      </div>
+    </div>
+  );
+}

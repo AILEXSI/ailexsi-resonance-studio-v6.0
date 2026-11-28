@@ -1,0 +1,80 @@
+/* Beat-Slicer Lab overlay (isolated, all classes prefixed beat-lab-). */
+.beat-lab-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 8, 12, 0.6);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 16px;
+  overflow: auto;
+  z-index: 45;
+}
+.beat-lab-card {
+  width: min(1200px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 18px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+  font-size: 12px;
+}
+.beat-lab-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.beat-lab-head h2 { margin: 0 0 4px; font-size: 14px; }
+.beat-lab-head p { margin: 0; color: var(--muted); }
+.beat-lab-close { width: 28px; height: 28px; padding: 0; font-size: 18px; line-height: 1; }
+.beat-lab-section { display: flex; flex-direction: column; gap: 6px; }
+.beat-lab-row, .beat-lab-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.beat-lab-controls { flex-direction: row; }
+.beat-lab-mode { display: inline-flex; gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; margin: 0; }
+.beat-lab-mode legend { padding: 0 4px; color: var(--muted); }
+.beat-lab-mode input[type="number"] { width: 56px; }
+.beat-lab-file { display: inline-flex; gap: 6px; align-items: center; }
+.beat-lab-ok { color: var(--accent); }
+.beat-lab-warn { color: #ff8a6a; }
+.beat-lab-stem-table, .beat-lab-scenes table { border-collapse: collapse; width: 100%; font-family: var(--mono); }
+.beat-lab-stem-table th, .beat-lab-stem-table td, .beat-lab-scenes th, .beat-lab-scenes td {
+  text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--line);
+}
+.beat-lab-name { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.beat-lab-stats { flex-direction: row; flex-wrap: wrap; gap: 14px; font-family: var(--mono); }
+.beat-lab-warnings { margin: 0; padding-left: 18px; color: #ffcf6a; width: 100%; }
+.beat-lab-time { font-family: var(--mono); }
+.beat-lab-wave {
+  position: relative;
+  height: 140px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: crosshair;
+  overflow: hidden;
+}
+.beat-lab-wave svg { display: block; }
+.beat-lab-wave-path { stroke: #6f8fb3; stroke-width: 1; fill: none; vector-effect: non-scaling-stroke; }
+.beat-lab-beat { stroke: rgba(200, 200, 200, 0.35); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.beat-lab-downbeat { stroke: #ffcf6a; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.beat-lab-cut { stroke: #ff5a5a; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.beat-lab-bar1-line { stroke: #4dff8a; stroke-width: 3; vector-effect: non-scaling-stroke; }
+.beat-lab-playhead { stroke: #ffffff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.beat-lab-bar1 {
+  position: absolute;
+  top: 2px;
+  transform: translateX(4px);
+  background: #4dff8a;
+  color: #08130c;
+  font-weight: 700;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  pointer-events: none;
+}
+.beat-lab-legend { margin: 0; color: var(--muted); }
+.beat-lab-scenes { max-height: 320px; overflow: auto; }
+.beat-lab-scene-row { cursor: pointer; }
+.beat-lab-scene-row:hover { background: var(--panel-2); }
