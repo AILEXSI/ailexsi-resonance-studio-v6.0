@@ -197,6 +197,11 @@ export function App() {
   const [beatLabOpen, setBeatLabOpen] = useState(false);
   // React.lazy merkt sich einen fehlgeschlagenen Import dauerhaft; nach einem Ladefehler wird neu erzeugt.
   const [BeatSlicerLab, setBeatSlicerLab] = useState(makeBeatSlicerLab);
+  const [labBoundaryKey, setLabBoundaryKey] = useState(0);
+  const resetBeatSlicerLab = () => {
+    setBeatSlicerLab(() => makeBeatSlicerLab());
+    setLabBoundaryKey((k) => k + 1);
+  };
   const beatLabOpenRef = useRef(false);
   beatLabOpenRef.current = beatLabOpen;
   const layoutStore = browserLayoutStorage();
@@ -1875,10 +1880,12 @@ export function App() {
       <ShortcutsOverlay open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       {beatLabOpen ? (
         <LabErrorBoundary
+          key={labBoundaryKey}
           onClose={() => {
             setBeatLabOpen(false);
-            setBeatSlicerLab(makeBeatSlicerLab);
+            resetBeatSlicerLab();
           }}
+          onRetry={resetBeatSlicerLab}
         >
           <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
             <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} />

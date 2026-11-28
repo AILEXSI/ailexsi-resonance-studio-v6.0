@@ -7,10 +7,17 @@ import {
   MAX_DECODED_BYTES_TOTAL,
   STEM_TOO_LONG_MESSAGE,
   assertDecodedBudget,
+  ANALYSIS_COPY_BUDGET_MESSAGE,
+  analysisCopyReservedBytes,
   assertFitsRemaining,
+  clearAnalysisCopyReservation,
   decodedBytesOf,
   decodedBytesOfStems,
   isWavHead,
+  remainingDecodedBytes,
+  releaseAnalysisCopy,
+  reserveAnalysisCopy,
+
   preflightStemHead,
   type LabStem,
 } from "../../src/ui/beat-slicer-lab/labModel";
@@ -43,6 +50,24 @@ function wav(opts: { sr?: number; ch?: number; bits?: number; fmt?: number; decl
   return out;
 }
 
+
+/** data chunk first, then fmt: a legal WAV that the old header loop would miss. */
+function wavFmtAfterData(opts: { sr?: number; ch?: number; bits?: number; fmt?: number; frames: number }): Uint8Array {
+  const sr = opts.sr ?? 8000;
+  const ch = opts.ch ?? 1;
+  const bits = opts.bits ?? 16;
+  const format = opts.fmt ?? 1;
+  const frameBytes = (bits / 8) * ch;
+  const dataSize = opts.frames * frameBytes;
+  const fmtChunk = [...tag("fmt "), ...u32(16), ...u16(format), ...u16(ch), ...u32(sr), ...u32(sr * frameBytes), ...u16(frameBytes), ...u16(bits)];
+  const dataChunk = [...tag("data"), ...u32(dataSize), ...Array(dataSize).fill(0)];
+  const body = [...tag("WAVE"), ...dataChunk, ...fmtChunk];
+  const out = new Uint8Array(8 + body.length);
+  out.set([...tag("RIFF"), ...u32(body.length)], 0);
+  out.set(body, 8);
+  return out;
+}
+
 describe("readWavHeader (additive slicer export)", () => {
   it("agrees with parseWav on real small files: same frames, channels, rate", () => {
     for (const [ch, bits, fmt] of [
@@ -68,6 +93,20 @@ describe("readWavHeader (additive slicer export)", () => {
     expect(h.durationSec).toBeCloseTo(600, 9);
     expect(h.frames).toBe(48000 * 600);
     expect(h.dataOffset).toBe(head.length);
+  });
+
+  it("QA 3: fmt after data is accepted (order independent, still fail closed if fmt is missing from the prefix)", () => {
+    const bytes = wavFmtAfterData({ sr: 8000, ch: 2, bits: 16, frames: 800 });
+    const h = readWavHeader(bytes, bytes.length);
+    const p = parseWav(bytes);
+    expect(h.frames).toBe(p.length);
+    expect(h.channels).toBe(p.numberOfChannels);
+    expect(h.sampleRate).toBe(p.sampleRate);
+    expect(h.frames).toBe(800);
+    expect(h.channels).toBe(2);
+    // Prefix that contains the data header but not the trailing fmt: fail closed.
+    const cut = bytes.slice(0, 12 + 8 + 4); // RIFF/WAVE + data id + size, no fmt
+    expect(() => readWavHeader(cut, bytes.length)).toThrow(/missing fmt chunk/);
   });
 
   it("rejects a header longer than MAX_DURATION_SEC without any sample data", () => {
@@ -221,5 +260,33 @@ describe("decoded budget model", () => {
     expect(() => assertDecodedBudget(MAX_DECODED_BYTES_TOTAL - 100, 101)).toThrow(DECODED_BUDGET_MESSAGE);
     expect(() => assertFitsRemaining(100, 100)).not.toThrow();
     expect(() => assertFitsRemaining(100, 101)).toThrow(DECODED_BUDGET_MESSAGE);
+  });
+});
+
+describe("N2 analysis copy reservation (model)", () => {
+  it("remainingDecodedBytes subtracts stems and the reserved copy, reserve rejects without taking a slot when it would not fit, release restores it", () => {
+    clearAnalysisCopyReservation();
+    const stems = [
+      {
+        id: "a",
+        name: "a",
+        role: "drums" as const,
+        status: "ready" as const,
+        buffer: { sampleRate: 48000, numberOfChannels: 2, length: 10, getChannelData: () => new Float32Array(1) },
+        error: null,
+        inMix: false,
+      },
+    ];
+    const stemBytes = decodedBytesOf(stems[0].buffer!);
+    expect(remainingDecodedBytes(stems)).toBe(MAX_DECODED_BYTES_TOTAL - stemBytes);
+    reserveAnalysisCopy(100, stemBytes);
+    expect(analysisCopyReservedBytes()).toBe(100);
+    expect(remainingDecodedBytes(stems)).toBe(MAX_DECODED_BYTES_TOTAL - stemBytes - 100);
+    expect(() => reserveAnalysisCopy(MAX_DECODED_BYTES_TOTAL, stemBytes)).toThrow(ANALYSIS_COPY_BUDGET_MESSAGE);
+    expect(analysisCopyReservedBytes()).toBe(100);
+    releaseAnalysisCopy(100);
+    expect(analysisCopyReservedBytes()).toBe(0);
+    expect(remainingDecodedBytes(stems)).toBe(MAX_DECODED_BYTES_TOTAL - stemBytes);
+    clearAnalysisCopyReservation();
   });
 });

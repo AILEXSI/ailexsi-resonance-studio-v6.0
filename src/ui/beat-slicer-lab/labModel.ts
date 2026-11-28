@@ -67,6 +67,8 @@ export const DECODE_RATE_FOR_ESTIMATE = 48000;
 
 export const COMPRESSED_TOO_LARGE_MESSAGE = "Komprimierte Datei ist zu gross (maximal 48 MB). WAV ist bis 256 MB erlaubt.";
 export const DECODED_BUDGET_MESSAGE = "Speicherbudget fuer dekodierte Stems (1,5 GB) waere ueberschritten. Dieser Stem wurde nicht geladen.";
+export const ANALYSIS_COPY_BUDGET_MESSAGE =
+  "Speicherbudget fuer dekodierte Stems (1,5 GB) waere durch die Kopie an den Worker ueberschritten. Die Analyse wurde nicht gestartet.";
 
 export type StemPreflight =
   | { kind: "wav"; durationSec: number; decodedBytes: number }
@@ -119,6 +121,42 @@ export function assertDecodedBudget(usedBytes: number, addBytes: number): void {
 /** Same check from the caller's side: `addBytes` must fit into what is still left. */
 export function assertFitsRemaining(remainingBytes: number, addBytes: number): void {
   if (addBytes > remainingBytes) throw new Error(DECODED_BUDGET_MESSAGE);
+}
+
+/**
+ * N2: the drums channel copy sent to the worker counts against the same 1.5 GiB
+ * budget as the loaded stems. Reserve before copyChannels, release after the
+ * transfer has finished, the run has ended, or the run was cancelled. One
+ * reservation at a time (the client terminates a previous run first).
+ */
+let analysisCopyReserved = 0;
+
+export function analysisCopyReservedBytes(): number {
+  return analysisCopyReserved;
+}
+
+/** Bytes still free under the 1.5 GiB cap, after loaded stems and the analysis copy. */
+export function remainingDecodedBytes(stems: readonly LabStem[]): number {
+  return MAX_DECODED_BYTES_TOTAL - decodedBytesOfStems(stems) - analysisCopyReserved;
+}
+
+/** Reserve `bytes` on top of `usedByStems` and any current reservation. Call before the copy. */
+export function reserveAnalysisCopy(bytes: number, usedByStems: number): void {
+  const add = Math.max(0, bytes);
+  if (usedByStems + analysisCopyReserved + add > MAX_DECODED_BYTES_TOTAL) {
+    throw new Error(ANALYSIS_COPY_BUDGET_MESSAGE);
+  }
+  analysisCopyReserved += add;
+}
+
+/** Release a previous reserveAnalysisCopy. The caller must not release the same reservation twice. */
+export function releaseAnalysisCopy(bytes: number): void {
+  analysisCopyReserved = Math.max(0, analysisCopyReserved - Math.max(0, bytes));
+}
+
+/** Tests and defensive cleanup: drop any leftover reservation. */
+export function clearAnalysisCopyReservation(): void {
+  analysisCopyReserved = 0;
 }
 
 export interface StemImportPlan {

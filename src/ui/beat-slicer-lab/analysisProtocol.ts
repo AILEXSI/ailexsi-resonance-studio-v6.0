@@ -7,7 +7,7 @@
  * plain function so it can be tested without a real Worker.
  */
 
-import type { AudioBufferLike, StemBeatSlicerResult } from "../../ai-video/stemBeatSlicer.ts";
+import { MAX_SAMPLE_RATE, type AudioBufferLike, type StemBeatSlicerResult } from "../../ai-video/stemBeatSlicer.ts";
 import { isLabProfile, runLabPipeline } from "./labModel.ts";
 
 export const MAX_ANALYSIS_CHANNELS = 32;
@@ -78,12 +78,12 @@ export function parseAnalyzeRequest(data: unknown): AnalyzeRequest | null {
   if (d.type !== "analyze") return null;
   if (typeof d.runId !== "number" || !Number.isSafeInteger(d.runId)) return null;
   if (typeof d.profileId !== "string" || !isLabProfile(d.profileId)) return null;
-  if (typeof d.sampleRate !== "number" || !Number.isFinite(d.sampleRate) || d.sampleRate <= 0) return null;
+  if (typeof d.sampleRate !== "number" || !Number.isFinite(d.sampleRate) || d.sampleRate <= 0 || d.sampleRate > MAX_SAMPLE_RATE) return null;
   const ch = d.channels;
   if (!Array.isArray(ch) || ch.length < 1 || ch.length > MAX_ANALYSIS_CHANNELS) return null;
   if (!ch.every(isFloat32Array)) return null;
   const len = (ch[0] as Float32Array).length;
-  if (!ch.every((c) => (c as Float32Array).length === len)) return null;
+  if (len < 1 || !ch.every((c) => (c as Float32Array).length === len)) return null;
   return { type: "analyze", runId: d.runId, profileId: d.profileId, sampleRate: d.sampleRate, channels: ch as Float32Array[] };
 }
 
