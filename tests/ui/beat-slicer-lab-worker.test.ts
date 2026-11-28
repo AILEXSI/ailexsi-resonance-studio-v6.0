@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ANALYSIS_ERROR_MESSAGES,
   AnalysisError,
@@ -9,7 +9,16 @@ import {
   type AnalyzeResultResponse,
 } from "../../src/ui/beat-slicer-lab/analysisProtocol";
 import { copyChannels, createAnalysisClient, createAnalysisWorker } from "../../src/ui/beat-slicer-lab/analysisClient";
-import { runLabPipeline } from "../../src/ui/beat-slicer-lab/labModel";
+import { MAX_SAMPLE_RATE } from "../../src/ai-video/stemBeatSlicer";
+import {
+  ANALYSIS_COPY_BUDGET_MESSAGE,
+  analysisCopyReservedBytes,
+  clearAnalysisCopyReservation,
+  decodedBytesOf,
+  MAX_DECODED_BYTES_TOTAL,
+  remainingDecodedBytes,
+  runLabPipeline,
+} from "../../src/ui/beat-slicer-lab/labModel";
 import { fakeWorkerFactory } from "./beat-slicer-lab-fake-worker";
 import { labKickBuffer } from "./beat-slicer-lab-signal";
 
@@ -27,6 +36,10 @@ function req(over: Record<string, unknown> = {}) {
     ...over,
   };
 }
+
+afterEach(() => {
+  clearAnalysisCopyReservation();
+});
 
 describe("worker protocol (pure handler)", () => {
   it("answers one request with the byte identical pipeline result and echoes the run id", () => {
@@ -64,6 +77,8 @@ describe("worker protocol (pure handler)", () => {
       req({ profileId: 3 }),
       req({ sampleRate: 0 }),
       req({ sampleRate: Number.NaN }),
+      req({ sampleRate: MAX_SAMPLE_RATE + 1 }),
+      req({ channels: [new Float32Array(0)] }),
       req({ channels: [] }),
       req({ channels: "no" }),
       req({ channels: [new Float64Array(10)] }),
@@ -78,6 +93,18 @@ describe("worker protocol (pure handler)", () => {
       expect(r.message).toBe(ANALYSIS_ERROR_MESSAGES.BAD_REQUEST);
     }
     expect((handleAnalysisRequest(req({ profileId: "x", runId: 42 })) as AnalyzeErrorResponse).runId).toBe(42);
+  });
+
+  it("N3: sampleRate above MAX_SAMPLE_RATE and length 0 are rejected, exact max and length 1 are accepted", () => {
+    expect(parseAnalyzeRequest(req({ sampleRate: MAX_SAMPLE_RATE + 1 }))).toBeNull();
+    expect(parseAnalyzeRequest(req({ channels: [new Float32Array(0)] }))).toBeNull();
+    const atMax = parseAnalyzeRequest(req({ sampleRate: MAX_SAMPLE_RATE, channels: [new Float32Array(1)] }));
+    expect(atMax).not.toBeNull();
+    expect(atMax?.sampleRate).toBe(MAX_SAMPLE_RATE);
+    expect(atMax?.channels[0].length).toBe(1);
+    const one = parseAnalyzeRequest(req({ channels: [new Float32Array(1)] }));
+    expect(one).not.toBeNull();
+    expect(one?.channels[0].length).toBe(1);
   });
 
   it("a throwing pipeline becomes ANALYSIS_FAILED, never a partial result", () => {
@@ -252,5 +279,69 @@ describe("analysis client", () => {
     expect(f.workers[1].terminated).toBe(true);
     await expect(client.run(kick, "wan-2.1")).rejects.toMatchObject({ code: "DISPOSED" });
     expect(f.workers).toHaveLength(2);
+  });
+});
+
+describe("N2 analysis copy budget", () => {
+  it("reserves the drums copy before getChannelData and rejects without copying when it would not fit", async () => {
+    let copies = 0;
+    const buf = {
+      sampleRate: 48000,
+      numberOfChannels: 1,
+      length: 100,
+      getChannelData: () => {
+        copies += 1;
+        return new Float32Array(100);
+      },
+    };
+    const { factory } = fakeWorkerFactory("manual");
+    const client = createAnalysisClient(factory);
+    await expect(client.run(buf, "wan-2.1", MAX_DECODED_BYTES_TOTAL)).rejects.toThrow(ANALYSIS_COPY_BUDGET_MESSAGE);
+    expect(copies).toBe(0);
+    expect(analysisCopyReservedBytes()).toBe(0);
+    expect(client.hasWorker()).toBe(true);
+  });
+
+  it("holds the reservation until the run finishes, then releases it", async () => {
+    const { factory, workers } = fakeWorkerFactory("manual");
+    const client = createAnalysisClient(factory);
+    const used = 1000;
+    const copyBytes = decodedBytesOf(kick);
+    const p = client.run(kick, "wan-2.1", used);
+    expect(analysisCopyReservedBytes()).toBe(copyBytes);
+    expect(remainingDecodedBytes([])).toBe(MAX_DECODED_BYTES_TOTAL - copyBytes);
+    workers[0].answerPending();
+    await expect(p).resolves.toBeTruthy();
+    expect(analysisCopyReservedBytes()).toBe(0);
+    expect(remainingDecodedBytes([])).toBe(MAX_DECODED_BYTES_TOTAL);
+  });
+
+  it("releases the reservation on cancel and on dispose", async () => {
+    const { factory } = fakeWorkerFactory("manual");
+    const client = createAnalysisClient(factory);
+    const p = client.run(kick, "wan-2.1", 0);
+    expect(analysisCopyReservedBytes()).toBe(decodedBytesOf(kick));
+    client.cancel();
+    await expect(p).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(analysisCopyReservedBytes()).toBe(0);
+
+    const p2 = client.run(kick, "wan-2.1", 0);
+    expect(analysisCopyReservedBytes()).toBe(decodedBytesOf(kick));
+    client.dispose();
+    await expect(p2).rejects.toMatchObject({ code: "DISPOSED" });
+    expect(analysisCopyReservedBytes()).toBe(0);
+  });
+
+  it("a superseding run releases the old reservation before reserving the new one", async () => {
+    const { factory, workers } = fakeWorkerFactory("manual");
+    const client = createAnalysisClient(factory);
+    const first = client.run(kick, "wan-2.1", 0);
+    expect(analysisCopyReservedBytes()).toBe(decodedBytesOf(kick));
+    const second = client.run(kick, "ltx-video", 0);
+    await expect(first).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(analysisCopyReservedBytes()).toBe(decodedBytesOf(kick));
+    workers[1].answerPending();
+    await expect(second).resolves.toBeTruthy();
+    expect(analysisCopyReservedBytes()).toBe(0);
   });
 });
