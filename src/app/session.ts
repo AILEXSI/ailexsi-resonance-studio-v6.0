@@ -168,7 +168,7 @@ import {
   scrollZoomAroundPlayhead,
 } from "../core/zoom";
 
-import { autoCutProject, type AutoCutApplyOptions } from "../ai-video/autoCutApply";
+import { autoCutProject, type AutoCutApplyError, type AutoCutApplyOptions, type AutoCutApplySummary } from "../ai-video/autoCutApply";
 import type { AutoCutPlan } from "../ai-video/autoCutPlanner";
 
 export interface Session {
@@ -1014,13 +1014,26 @@ export function applyMarkerBatch(
  * See ai-video/autoCutApply.ts for the rules and the typed error codes.
  */
 export function applyAutoCut(session: Session, plan: AutoCutPlan, options: AutoCutApplyOptions = {}): Session {
+  return applyAutoCutDetailed(session, plan, options).session;
+}
+
+/** Same as applyAutoCut, but also returns the apply summary (with its typed warnings) or the typed error. */
+export interface AutoCutApplied {
+  session: Session;
+  /** Present when the plan was applied. */
+  summary: AutoCutApplySummary | null;
+  /** Present when nothing was written. */
+  error: AutoCutApplyError | null;
+}
+
+export function applyAutoCutDetailed(session: Session, plan: AutoCutPlan, options: AutoCutApplyOptions = {}): AutoCutApplied {
   const result = autoCutProject(session.project, plan, options);
-  if (!result.ok) return { ...session, error: `${result.error.code}: ${result.error.message}` };
+  if (!result.ok) return { session: { ...session, error: `${result.error.code}: ${result.error.message}` }, summary: null, error: result.error };
   const { summary } = result;
   const parts = [`${summary.clipsAdded} clips`, `${summary.visEventsAdded} VIS events`];
   const warned = summary.warnings.filter((w) => w.count > 0).map((w) => `${w.code}:${w.count}`);
   const note = warned.length > 0 ? `, warnings ${warned.join(" ")}` : "";
-  return withHistory(session, result.project, `Auto-Cut applied (${parts.join(", ")}${note})`);
+  return { session: withHistory(session, result.project, `Auto-Cut applied (${parts.join(", ")}${note})`), summary, error: null };
 }
 
 function selectedVisEvent(session: Session) {

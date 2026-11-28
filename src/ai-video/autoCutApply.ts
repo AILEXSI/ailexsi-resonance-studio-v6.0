@@ -49,6 +49,8 @@ import type { AutoCutPlan, AutoCutShot } from "./autoCutPlanner";
 export const AUTOCUT_SUPPORTED_PLAN_VERSIONS: readonly string[] = ["autocut-1.0.0"];
 export const AUTOCUT_ID_PREFIX = "ac_";
 export const AUTOCUT_MAX_SHOTS = 20_000;
+/** Highest plan fps the planner allows (MAX_AUTO_CUT_FPS). */
+const AUTOCUT_MAX_FPS = 240;
 /** 24 h plus the 1200 s song cap of the planner: no shot may start or end after this. */
 export const AUTOCUT_MAX_TIME_MS = 24 * 60 * 60 * 1000 + 1200 * 1000;
 /** Asset ids are cut to this many characters in error messages. */
@@ -75,7 +77,7 @@ export type AutoCutApplyWarningCode =
   | "AUTOCUT_V1_UNDER_V2"
   | "AUTOCUT_SONG_NOT_VERIFIED";
 
-/** Not an error: the apply went through, but the user should know. `count` is the number of clips concerned (0 for none). */
+/** Not an error: the apply went through, but the user should know. `count` is the number of clips concerned (1 for a plan level notice, so it always shows). */
 export interface AutoCutApplyWarning {
   code: AutoCutApplyWarningCode;
   count: number;
@@ -209,22 +211,31 @@ export function validateAutoCutPlan(project: Project, plan: AutoCutPlan): AutoCu
   return null;
 }
 
-/** Song check (QA N3). Needs a validated plan. Returns null when the plan fits the song. */
+/**
+ * Song check (QA N3, N7, N8). Needs a validated plan. Returns null when the plan fits the song.
+ * One frame of tolerance is the longer of 1/30 s and one frame of the plan's own fps (a 24 or 25 fps `ceil` plan ends up to a
+ * whole plan frame after the song). The plan start is `shots[0].startMs` and must agree with `options.timelineOffsetMs`.
+ */
 function checkSong(project: Project, plan: AutoCutPlan, song: { assetId: string; durationMs: number }): AutoCutApplyError | null {
   const mismatch = (message: string): AutoCutApplyError => ({ code: "AUTOCUT_SONG_MISMATCH", message });
+  const invalid = (message: string): AutoCutApplyError => ({ code: "AUTOCUT_INVALID_PLAN", message });
+  const o = (plan as { options?: { timelineOffsetMs?: unknown; fps?: unknown } }).options;
+  const fps = o?.fps;
+  if (typeof fps !== "number" || !Number.isFinite(fps) || fps <= 0 || fps > AUTOCUT_MAX_FPS) return invalid("plan options carry no valid fps");
+  const offset = o?.timelineOffsetMs;
+  if (!isInt(offset) || offset < 0 || offset > AUTOCUT_MAX_TIME_MS) return invalid("plan options carry no valid timelineOffsetMs");
+  const planStart = plan.shots[0]!.startMs;
+  if (planStart !== offset) return invalid(`the first shot starts at ${planStart} ms but the plan options say timelineOffsetMs ${offset}`);
+  const tolerance = Math.max(FRAME_MS, 1000 / fps);
   const asset = project.assets.find((a) => a.id === song.assetId);
   if (!asset || asset.missing || asset.kind !== "audio") {
     return mismatch(`song asset ${safeIdForMessage(song.assetId)} is missing from the project or is not an audio asset`);
   }
-  if (Math.abs(asset.durationMs - song.durationMs) > FRAME_MS) {
+  if (Math.abs(asset.durationMs - song.durationMs) > tolerance) {
     return mismatch(`song asset ${safeIdForMessage(song.assetId)} is ${asset.durationMs} ms long, the plan was made for ${song.durationMs} ms`);
   }
-  const offset = (plan as { options?: { timelineOffsetMs?: unknown } }).options?.timelineOffsetMs;
-  if (!isInt(offset) || offset < 0 || offset > AUTOCUT_MAX_TIME_MS) {
-    return { code: "AUTOCUT_INVALID_PLAN", message: "plan options carry no valid timelineOffsetMs" };
-  }
-  const planEnd = plan.shots[plan.shots.length - 1]!.endMs - offset;
-  if (planEnd > song.durationMs + FRAME_MS) {
+  const planEnd = plan.shots[plan.shots.length - 1]!.endMs - planStart;
+  if (planEnd > song.durationMs + tolerance) {
     return mismatch(`the plan runs ${planEnd} ms but the song is only ${song.durationMs} ms long`);
   }
   return null;
@@ -471,8 +482,11 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
   const warnings: AutoCutApplyWarning[] = [];
   const shown = (c: Clip) => c.enabled !== false;
   if (v1Muted) {
-    const outside = clips.filter((c) => {
-      if (c.trackId !== "V1" || !shown(c) || c.gain <= 0) return false;
+    // Distinct user clips (original clips, not their trimmed pieces, no earlier Auto-Cut clips) that keep audible material
+    // outside the range. Removed clips are gone, so they do not count.
+    const outside = project.clips.filter((c) => {
+      if (c.trackId !== "V1" || !shown(c) || c.gain <= 0 || isAutoCutId(c.id) || removedClipIds.has(c.id)) return false;
+      if (!(c.startMs < rs || clipEndMs(c) > re)) return false;
       const a = assetsById.get(c.assetId);
       return !!a && a.kind === "video" && a.hasAudio !== false;
     }).length;
@@ -508,7 +522,7 @@ export function autoCutProject(project: Project, plan: AutoCutPlan, options: Aut
     }
   }
   if (!song) {
-    warnings.push({ code: "AUTOCUT_SONG_NOT_VERIFIED", count: 0, message: "no song was passed, the plan was not checked against the song" });
+    warnings.push({ code: "AUTOCUT_SONG_NOT_VERIFIED", count: 1, message: "no song was passed, the plan was not checked against the song" });
   }
 
   const visualizer =

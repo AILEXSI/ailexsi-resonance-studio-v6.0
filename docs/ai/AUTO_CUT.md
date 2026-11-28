@@ -130,9 +130,15 @@ und danach) die Bildquelle und dass kein Frame schwarz ist. Der Export Pfad selb
 
 `applyAutoCut(session, plan, { song: { assetId, durationMs } })`. Mit `song` verweigert Apply einen veralteten Plan mit
 `AUTOCUT_SONG_MISMATCH`, wenn das Asset im Projekt fehlt (oder `missing` oder nicht Audio ist), seine Dauer um mehr als einen Frame
-(1000/30 ms) von `song.durationMs` abweicht, oder das Plan Ende (ohne `timelineOffsetMs`) mehr als einen Frame ueber dem Songende liegt.
-Der echte Song laeuft um 7 ms ueber, das bleibt erlaubt. Ohne `song` laeuft Apply wie bisher und meldet die Warnung
-`AUTOCUT_SONG_NOT_VERIFIED`. PR-C reicht den Song durch.
+von `song.durationMs` abweicht, oder das Plan Ende (gemessen ab dem Start des ersten Schnitts) mehr als einen Frame ueber dem
+Songende liegt. Ein Frame ist hier das Laengere von 1000/30 ms und einem Frame der Plan fps (`plan.options.fps`, 24 fps `ceil`
+laeuft bis zu 41,7 ms ueber das Songende). Der Plan Start ist `shots[0].startMs` und muss zu `options.timelineOffsetMs` passen,
+sonst `AUTOCUT_INVALID_PLAN` (ein erfundener Offset kann die Pruefung nicht umgehen). Ungueltige `options.fps` mit `song` ist
+ebenfalls `AUTOCUT_INVALID_PLAN`. Der echte Song laeuft um 7 ms ueber, das bleibt erlaubt. Ohne `song` laeuft Apply wie bisher
+und meldet die Warnung `AUTOCUT_SONG_NOT_VERIFIED` (Count 1, damit sie im Status Text erscheint). PR-C reicht den Song durch.
+
+`applyAutoCutDetailed(session, plan, options)` in `app/session.ts` liefert zusaetzlich `{ session, summary, error }` mit der
+Summary samt `warnings` (`applyAutoCut` gibt weiter nur die Session zurueck). Die UI zeigt die Warnungen aus der Summary.
 
 ### Warnungen (`summary.warnings`, nie eine Ablehnung)
 
@@ -140,10 +146,10 @@ Jede Warnung hat `code`, `count` (Anzahl Clips) und `message`. Die Session zeigt
 
 | Code | Wann |
 | --- | --- |
-| `AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS` | V1 wird stumm geschaltet und es gibt hoerbare Video Clips mit Ton auf V1 ausserhalb des Bereichs |
+| `AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS` | V1 wird stumm geschaltet und es gibt hoerbare Video Clips mit Ton auf V1 ausserhalb des Bereichs. Gezaehlt werden eigene Clips einzeln (ein geteilter Clip zaehlt einmal, fruehere `ac_` Clips zaehlen nicht) |
 | `AUTOCUT_VIS_COVERED_BY_V1` / `_V2` | VIS Schnitte liegen unter eigenen aktiven Clips auf V1 oder V2 (Video gewinnt gegen VIS im Bild) |
 | `AUTOCUT_V1_UNDER_V2` | aktive V2 Clips liegen vor neuen V1 Medien Schnitten und verdecken sie |
-| `AUTOCUT_SONG_NOT_VERIFIED` | `song` wurde nicht uebergeben |
+| `AUTOCUT_SONG_NOT_VERIFIED` | `song` wurde nicht uebergeben (Count 1) |
 
 **Nebenwirkung des Standard Mute:** der Mute gilt fuer die ganze Spur V1, nicht nur fuer den Auto-Cut Bereich. Ein eigener V1 Clip
 mit Ton ausserhalb des Bereichs wird im Export stumm. Der Standard bleibt (Entscheidung offen), `silenceMediaAudio: false`
