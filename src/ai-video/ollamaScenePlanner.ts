@@ -290,10 +290,13 @@ function r3(x: number): number {
   return Math.round(x * 1000) / 1000;
 }
 
-const UNSAFE_CHARS = /[\u0000-\u001f\u007f\u0080-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+/** Control (Cc), format (Cf, bidi marks, joiners, soft hyphen, tag chars), line and paragraph separators (Zl, Zp) and U+034F. */
+const UNSAFE_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f]/u;
+/** Same set with `g` for `replace` only (`.test` must never use it, it keeps lastIndex state). */
+const UNSAFE_CHARS_ALL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f]/gu;
 
 function cleanText(s: string, max: number): string {
-  return s.replace(UNSAFE_CHARS, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  return s.replace(UNSAFE_CHARS_ALL, " ").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
 export interface PlannerSectionInput {
@@ -417,7 +420,6 @@ export interface ValidatedPlan {
 }
 
 function hasControl(s: string): boolean {
-  UNSAFE_CHARS.lastIndex = 0;
   return UNSAFE_CHARS.test(s);
 }
 

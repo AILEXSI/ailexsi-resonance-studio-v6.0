@@ -350,7 +350,8 @@ describe("scene planner: strict validation, fail closed", () => {
     expect(code(JSON.stringify(b2))).toBe("BAD_PROMPT");
     const b3 = good(); b3.sections[0].prompt = "line\u0007bell";
     expect(code(JSON.stringify(b3))).toBe("BAD_PROMPT");
-    for (const ch of ["\u0080", "\u200b", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\ufeff"]) {
+    const wide = [0x061c, 0x2028, 0x2029, 0x00ad, 0x2060, 0x2064, 0x206a, 0x206f, 0xfff9, 0xfffb, 0x180e, 0x034f, 0xe0001, 0xe0020].map((c) => String.fromCodePoint(c));
+    for (const ch of ["\u0080", "\u200b", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\ufeff", ...wide]) {
       const bx = good(); bx.sections[0].prompt = `clean${ch}text`;
       expect(code(JSON.stringify(bx)), ch).toBe("BAD_PROMPT");
       const ax = good(); ax.anchors.style = `gritty${ch}film`;
