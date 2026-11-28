@@ -421,12 +421,14 @@ describe("stemSections: hardening", () => {
     const clean = detectSections(base, stems);
     const ghost = { index: -1, time: 0, beatPosition: 1, barIndex: 0, accent: 1 };
     const dirtyBeats = [
+      null,
+      undefined,
       { ...ghost, time: Number.NaN },
       { ...ghost, time: Number.POSITIVE_INFINITY },
       { ...ghost, time: Number.NEGATIVE_INFINITY },
       ...song.result.beats.slice().reverse(),
     ];
-    const dirty = detectSections({ ...base, beats: dirtyBeats }, stems);
+    const dirty = detectSections({ ...base, beats: dirtyBeats as typeof song.result.beats }, stems);
     expect(dirty.status).toBe("OK");
     expect(labels(dirty)).toEqual(labels(clean));
     expect(startBars(dirty)).toEqual(startBars(clean));
