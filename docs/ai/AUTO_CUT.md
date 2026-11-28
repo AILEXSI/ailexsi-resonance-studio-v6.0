@@ -10,15 +10,22 @@ Anwenden auf die Timeline (ein Undo-Schritt) und der Song auf A1 folgen in PR-B 
 
 `planAutoCut(input, options?)` gibt `{ ok: true, plan }` oder `{ ok: false, error: { code, message } }` zurueck.
 Es wirft nie. Fehlercodes: `INVALID_INPUT`, `INVALID_OPTIONS`, `INVALID_POOL`, `POOL_EMPTY`, `NO_BEATS`,
-`NO_SECTIONS`, `TOO_SHORT`. `autoCutInputFrom(slicerResult, sections, pool?)` baut die Eingabe aus den
-bestehenden Ergebnissen. `autoCutPlanHash(plan)` liefert einen Hash fuer Determinismus-Pruefungen.
+`NO_SECTIONS`, `TOO_SHORT`, `TOO_MANY_SHOTS` (mehr als 20 000 Schnitte). `autoCutInputFrom(slicerResult,
+sections, pool?)` baut die Eingabe aus den bestehenden Ergebnissen. `autoCutPlanHash(plan)` liefert einen
+Hash fuer Determinismus-Pruefungen (Lane a ist FNV-1a, Lane b eine eigene Mischung, nicht kryptografisch).
+Grenzen: hoechstens 4096 Szenen, 64 Eintraege pro `sceneIdsByLabel` Override, Pool-Asset-ID hoechstens
+256 Zeichen ohne Steuer-, Bidi- oder Nullbreite-Zeichen, Asset-Dauer hoechstens 24 h. `section.index`
+muss eindeutig und nicht negativ sein.
 
 ## Regeln
 
 - Jeder innere Schnitt liegt exakt auf einem Beat (vor der Frame-Rundung). Innere Abschnittsgrenzen werden
   zuerst auf den naechsten Beat gelegt. Nur 0 und das Songende sind keine Beats.
 - Kein Schnitt kreuzt eine Abschnittsgrenze. Abschnitte unter der Mindestlaenge werden vom Nachbarn
-  aufgenommen (Warnung `SECTION_ABSORBED`).
+  aufgenommen (Warnung `SECTION_ABSORBED`). Innere Grenzen rasten vorher auf den naechsten Beat ein
+  (bei Gleichstand der fruehere). Dadurch kann ein Abschnitt unter 0,4 s auf bis zu einen halben Beat
+  aufgeweitet werden, statt absorbiert zu werden. `SECTION_ABSORBED` greift nur, wenn Anfang und Ende
+  auf denselben Beat fallen oder die eingerasteten Grenzen naeher als die Mindestlaenge liegen.
 - Keine Luecken, keine Ueberlappung: Nachbarn teilen genau einen Grenzwert, jede Grenze wird einmal aus der
   absoluten Zeit gerundet. VIS Events ueberlappen nie (`visualizerEventAt` nimmt den ersten Treffer).
 - Mindestlaenge eines Schnitts 0,4 s, geprueft auf den gerundeten Frames.
