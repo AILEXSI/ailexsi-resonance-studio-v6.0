@@ -23,6 +23,11 @@ interface Props {
   onUndo?: () => void;
   onRedo?: () => void;
   onToggleShortcuts?: () => void;
+  /** D: audible downbeat click in Arrange (default off). */
+  clickOn?: boolean;
+  onToggleClick?: () => void;
+  /** D: number of Auto-Cut downbeat markers the click uses. */
+  clickDownbeatCount?: number;
 }
 
 export function Transport(props: Props) {
@@ -45,6 +50,24 @@ export function Transport(props: Props) {
           +1f
         </button>
       </div>
+      {props.onToggleClick ? (
+        <div className="transport-group" data-group="click">
+          <button
+            type="button"
+            className={props.clickOn ? "active" : ""}
+            data-testid="transport-click"
+            aria-pressed={props.clickOn === true}
+            title={
+              (props.clickDownbeatCount ?? 0) > 0
+                ? `Hoerbarer Klick auf die Downbeat Marker (DB) beim Abspielen. ${props.clickDownbeatCount} Downbeat Marker im Projekt.`
+                : "Hoerbarer Klick auf die Downbeat Marker (DB) beim Abspielen. Noch keine Downbeat Marker: erst Auto-Cut im Beat-Slicer Labor ausfuehren."
+            }
+            onClick={props.onToggleClick}
+          >
+            Klick
+          </button>
+        </div>
+      ) : null}
       <div className="transport-group" data-group="loop">
         <button type="button" className={props.project.loop ? "active" : ""} onClick={props.onToggleLoop}>
           Loop

@@ -1575,6 +1575,15 @@ body.media-asset-dragging .project-overlay-drawer {
   border-top: 8px solid #c4b5fd;
   pointer-events: none;
 }
+/* B: Auto-Cut grid markers, distinct from user markers (purple). */
+.marker-auto-db .marker-flag {
+  border-top-color: #38bdf8;
+}
+.marker-auto-abs .marker-flag {
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 12px solid #f59e0b;
+}
 .marker-x {
   position: absolute;
   top: -2px;

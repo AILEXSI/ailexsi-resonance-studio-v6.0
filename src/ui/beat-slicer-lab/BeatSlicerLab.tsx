@@ -98,9 +98,11 @@ const VIEW_SPANS: readonly { id: string; label: string; span: number | null }[] 
 let stemSeq = 0;
 
 export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, createWorker, derive = deriveSectionsAndPlan, onAutoCut }: BeatSlicerLabProps) {
-  if (!open) return null;
+  // C: closed means hidden, not unmounted, so the loaded song, the analysis and the settings survive
+  // closing and reopening. The host keeps this component mounted after the first open.
   return (
     <BeatSlicerLabBody
+      open={open}
       onClose={onClose}
       decode={decode}
       audioContextFactory={audioContextFactory}
@@ -112,13 +114,14 @@ export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioCon
 }
 
 function BeatSlicerLabBody({
+  open,
   onClose,
   decode,
   audioContextFactory,
   createWorker,
   derive = deriveSectionsAndPlan,
   onAutoCut,
-}: Omit<BeatSlicerLabProps, "open"> & { decode: StemDecoder; derive: typeof deriveSectionsAndPlan }) {
+}: BeatSlicerLabProps & { decode: StemDecoder; derive: typeof deriveSectionsAndPlan }) {
   const [stems, setStems] = useState<LabStem[]>([]);
   const [profileId, setProfileId] = useState(DEFAULT_LAB_PROFILE);
   const [result, setResult] = useState<StemBeatSlicerResult | null>(null);
@@ -128,8 +131,9 @@ function BeatSlicerLabBody({
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [mode, setMode] = useState<MarkerMode>("transient");
   const [offsetMs, setOffsetMs] = useState(DEFAULT_BASS_OFFSET_MS);
-  const [clickCuts, setClickCuts] = useState(true);
-  const [clickDownbeats, setClickDownbeats] = useState(false);
+  // Default: downbeat click on, cut click off (the cut click follows scene changes, not the beat).
+  const [clickCuts, setClickCuts] = useState(false);
+  const [clickDownbeats, setClickDownbeats] = useState(true);
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [viewId, setViewId] = useState("all");
@@ -280,6 +284,11 @@ function BeatSlicerLabBody({
     playerRef.current?.stop();
     setPlaying(false);
   }, []);
+
+  // C: closing the lab stops its playback (the lab stays mounted but hidden).
+  useEffect(() => {
+    if (!open) stopPlayback();
+  }, [open, stopPlayback]);
 
   const analyze = useCallback(
     (pid: string) => {
@@ -497,13 +506,13 @@ function BeatSlicerLabBody({
   const bar1Visible = markers?.bar1 && markers.bar1.time >= view.start && markers.bar1.time <= view.end;
 
   return (
-    <div className="beat-lab-overlay" data-testid="beat-lab">
+    <div className="beat-lab-overlay" data-testid={open ? "beat-lab" : "beat-lab-hidden"} hidden={!open} aria-hidden={open ? undefined : true}>
       <div className="beat-lab-card" role="dialog" aria-label="Beat-Slicer Labor" aria-modal="true">
         <header className="beat-lab-head">
           <div>
             <h2>Beat-Slicer Labor</h2>
             <p>
-              Testseite fuer den StemBeatSlicer. Ein fertiger Song (MP3 oder WAV) reicht, Stems sind optional. Die Analyse bleibt im Speicher. Nur der Auto-Cut Knopf schreibt ins Projekt (Song auf A1 und Schnitte).
+              Testseite fuer den StemBeatSlicer. Ein fertiger Song (MP3 oder WAV) reicht, Stems sind optional. Die Analyse bleibt im Speicher, auch wenn das Labor geschlossen und wieder geoeffnet wird. Nur der Auto-Cut Knopf schreibt ins Projekt (Song auf A1 und Schnitte).
             </p>
           </div>
           <button type="button" className="beat-lab-close" data-testid="beat-lab-close" aria-label="Schliessen" onClick={() => onClose?.()}>

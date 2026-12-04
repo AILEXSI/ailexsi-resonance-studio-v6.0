@@ -65,6 +65,8 @@ import { MediaBrowser } from "../ui/media-browser/MediaBrowser";
 import { Preview } from "../ui/preview/Preview";
 import { Inspector } from "../ui/inspector/Inspector";
 import { Transport } from "../ui/transport/Transport";
+import { ArrangeClickEngine } from "../ui/transport/ArrangeClick";
+import { autoDownbeatTimesMs } from "./autoCutGridMarkers";
 import { Timeline } from "../ui/timeline/Timeline";
 import { Mixer, type MixPeaks } from "../ui/mixer/Mixer";
 import { ProjectFilePanel } from "../ui/project-file/ProjectFilePanel";
@@ -197,6 +199,8 @@ export function App() {
   const shortcutsOpenRef = useRef(false);
   shortcutsOpenRef.current = shortcutsOpen;
   const [beatLabOpen, setBeatLabOpen] = useState(false);
+  // D: audible downbeat click in Arrange, default off, UI only (not in the project).
+  const [arrangeClickOn, setArrangeClickOn] = useState(false);
   // React.lazy merkt sich einen fehlgeschlagenen Import dauerhaft; nach einem Ladefehler wird neu erzeugt.
   const [BeatSlicerLab, setBeatSlicerLab] = useState(makeBeatSlicerLab);
   const [labBoundaryKey, setLabBoundaryKey] = useState(0);
@@ -206,6 +210,11 @@ export function App() {
   };
   const beatLabOpenRef = useRef(false);
   beatLabOpenRef.current = beatLabOpen;
+  // C: mount the lab on first open and keep it mounted (hidden) afterwards, so it keeps song, analysis, settings.
+  const [labMounted, setLabMounted] = useState(false);
+  useEffect(() => {
+    if (beatLabOpen) setLabMounted(true);
+  }, [beatLabOpen]);
   const layoutStore = browserLayoutStorage();
   const [mixerCollapsed, setMixerCollapsed] = useState(() => loadMixerCollapsed(layoutStore));
   const [inspectorCollapsed, setInspectorCollapsed] = useState(() => loadInspectorCollapsed(layoutStore));
@@ -1714,7 +1723,11 @@ export function App() {
         onRedo={() => runCommand({ type: "redo" })}
         onSeek={(ms) => setSession((s) => applyPlayhead(s, ms))}
         onToggleShortcuts={() => setShortcutsOpen((open) => !open)}
+        clickOn={arrangeClickOn}
+        onToggleClick={() => setArrangeClickOn((on) => !on)}
+        clickDownbeatCount={autoDownbeatTimesMs(session.project).length}
       />
+      <ArrangeClickEngine project={session.project} playing={session.playing} shuttleRate={session.shuttleRate} enabled={arrangeClickOn} />
 
       {screen === "cutter" ? (
         <Cutter
@@ -1912,7 +1925,8 @@ export function App() {
       />
 
       <ShortcutsOverlay open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      {beatLabOpen ? (
+      {labMounted ? (
+        <div className="beat-lab-host" data-testid="beat-lab-host" hidden={!beatLabOpen} inert={!beatLabOpen}>
         <LabErrorBoundary
           key={labBoundaryKey}
           onClose={() => {
@@ -1922,9 +1936,10 @@ export function App() {
           onRetry={resetBeatSlicerLab}
         >
           <Suspense fallback={<div className="beat-lab-overlay" data-testid="beat-lab-loading">Labor wird geladen ...</div>}>
-            <BeatSlicerLab open onClose={() => setBeatLabOpen(false)} onAutoCut={runLabAutoCut} />
+            <BeatSlicerLab open={beatLabOpen} onClose={() => setBeatLabOpen(false)} onAutoCut={runLabAutoCut} />
           </Suspense>
         </LabErrorBoundary>
+        </div>
       ) : null}
 
       <footer className="status" data-testid="status">

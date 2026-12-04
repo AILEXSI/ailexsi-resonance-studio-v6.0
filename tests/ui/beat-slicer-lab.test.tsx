@@ -193,6 +193,11 @@ describe("BeatSlicerLab component", () => {
     expect(playheadText().startsWith(formatTime(wan.scenes[2].startTime + 0.054))).toBe(true);
     expect(row(2).children[1].textContent).toBe(formatTime(wan.scenes[2].startTime));
 
+    // New default: downbeat click on, cut click off. Switch to cut clicks only for this check.
+    expect(q<HTMLInputElement>('[data-testid="beat-lab-click-cuts"]')!.checked).toBe(false);
+    expect(q<HTMLInputElement>('[data-testid="beat-lab-click-downbeats"]')!.checked).toBe(true);
+    await act(async () => q<HTMLInputElement>('[data-testid="beat-lab-click-downbeats"]')!.click());
+    await act(async () => q<HTMLInputElement>('[data-testid="beat-lab-click-cuts"]')!.click());
     // Playback from scene 3 with cut clicks only: 1 stem source + one click per later cut.
     await act(async () => q<HTMLInputElement>('[data-testid="beat-lab-mode-transient"]')!.click());
     await act(async () => row(2).click());

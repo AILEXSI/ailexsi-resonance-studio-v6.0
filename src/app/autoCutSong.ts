@@ -33,6 +33,7 @@ import { livingLinkedMate } from "../core/link";
 import { persistAssetBlob } from "../core/persistence";
 import { placeAsset, pushHistory } from "../core/timeline";
 import { applyAutoCutDetailed, type Session } from "./session";
+import { buildAutoGridMarkers, replaceAutoGridMarkers, type AutoGridMarkerCounts } from "./autoCutGridMarkers";
 
 export type AutoCutRounding = "nearest" | "ceil";
 
@@ -78,6 +79,8 @@ export interface AutoCutSongReport {
   sourceModeUsed: "vis" | "pool";
   visShots: number;
   mediaShots: number;
+  /** B: auto grid markers written in this undo step (downbeats "DB", section starts "ABS:<label>"). */
+  gridMarkers?: AutoGridMarkerCounts;
 }
 
 export type AutoCutSongOutcome =
@@ -393,11 +396,17 @@ export async function applySongAndAutoCut(
     mediaShots: plan.stats.mediaShots,
   };
   const message = resultMessage(report, request.song.kind === "drums");
+  // 6. B: downbeats + section boundaries as project markers, inside the same single history entry below.
+  // Previous auto markers in the song range are replaced (no duplicates), user markers stay.
+  const gridRangeEnd = asset.durationMs;
+  const grid = replaceAutoGridMarkers(applied.project, buildAutoGridMarkers(request.input, 0, gridRangeEnd), 0, gridRangeEnd);
+  const gridNote = ` ${grid.counts.downbeats} Downbeat Marker und ${grid.counts.sections} Abschnitts Marker gesetzt.`;
   const finalSession: Session = {
     ...applied,
+    project: grid.project,
     history: pushHistory(session.history, session.project),
-    status: message,
+    status: message + gridNote,
     error: null,
   };
-  return { ok: true, session: finalSession, message, report, warnings, cleanup };
+  return { ok: true, session: finalSession, message: message + gridNote, report: { ...report, gridMarkers: grid.counts }, warnings, cleanup };
 }
