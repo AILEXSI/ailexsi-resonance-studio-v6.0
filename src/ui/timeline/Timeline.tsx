@@ -55,6 +55,7 @@ import {
 import { CLIP_MENU_SHORTCUTS } from "../shortcuts/labels";
 import { AudioClipWave, VideoClipStrip } from "./ClipPreview";
 import { buildRulerTicks } from "../../core/ruler";
+import { isAutoDownbeatMarker, isAutoSectionMarker } from "../../app/autoCutGridMarkers";
 import { isAssetDrag, mediaDropPlace, readAssetDrag } from "../../core/media";
 import {
   arrangeRows,
@@ -1509,7 +1510,7 @@ export function Timeline({
             return (
               <div
                 key={m.id}
-                className={`marker${selected ? " selected" : ""}`}
+                className={`marker${selected ? " selected" : ""}${isAutoDownbeatMarker(m) ? " marker-auto-db" : isAutoSectionMarker(m) ? " marker-auto-abs" : ""}`}
                 data-testid={`marker-${m.id}`}
                 data-selected={selected ? "true" : "false"}
                 title={m.label}
