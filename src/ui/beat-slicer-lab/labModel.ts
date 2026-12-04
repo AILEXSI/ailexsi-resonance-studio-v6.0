@@ -194,6 +194,8 @@ export interface LabStem {
   error: string | null;
   /** Included in the playback mix. */
   inMix: boolean;
+  /** The imported file itself (kept for the Auto-Cut song import into the project). Optional, absent in old tests. */
+  file?: File | null;
 }
 
 /**

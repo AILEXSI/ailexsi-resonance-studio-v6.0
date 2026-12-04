@@ -5,8 +5,9 @@
  * needed) or stems are loaded with a browser file input and decoded in the
  * webview (Web Audio). Analysis source: the drums stem when one is loaded, else
  * the song (mix). After the analysis, sections and the Frame Engine plan are
- * derived on the main thread. Nothing is persisted into the project, no Tauri
- * commands, no clip management.
+ * derived on the main thread. Without onAutoCut nothing is persisted into the project
+ * (no Tauri commands, no clip management); the optional Auto-Cut button hands a
+ * request to the host.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -55,6 +56,7 @@ import {
   type LabPlayer,
   type StemDecoder,
 } from "./labAudio.ts";
+import { autoCutReady, buildAutoCutRequest, pickAutoCutSong, type AutoCutHandler, type AutoCutRounding } from "./labAutoCut.ts";
 import "./beat-slicer-lab.css";
 
 export interface BeatSlicerLabProps {
@@ -75,6 +77,11 @@ export interface BeatSlicerLabProps {
    * to the current analysis source (no stale derive after a role or import change).
    */
   derive?: typeof deriveSectionsAndPlan;
+  /**
+   * Host callback for the Auto-Cut button (song to A1 + cut + one undo step). Without it the
+   * lab stays read only and shows no button.
+   */
+  onAutoCut?: AutoCutHandler;
 }
 
 const WAVE_BINS = 1200;
@@ -90,7 +97,7 @@ const VIEW_SPANS: readonly { id: string; label: string; span: number | null }[] 
 
 let stemSeq = 0;
 
-export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, createWorker, derive = deriveSectionsAndPlan }: BeatSlicerLabProps) {
+export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioContextFactory, createWorker, derive = deriveSectionsAndPlan, onAutoCut }: BeatSlicerLabProps) {
   if (!open) return null;
   return (
     <BeatSlicerLabBody
@@ -99,6 +106,7 @@ export function BeatSlicerLab({ open, onClose, decode = decodeStemFile, audioCon
       audioContextFactory={audioContextFactory}
       createWorker={createWorker}
       derive={derive}
+      onAutoCut={onAutoCut}
     />
   );
 }
@@ -109,6 +117,7 @@ function BeatSlicerLabBody({
   audioContextFactory,
   createWorker,
   derive = deriveSectionsAndPlan,
+  onAutoCut,
 }: Omit<BeatSlicerLabProps, "open"> & { decode: StemDecoder; derive: typeof deriveSectionsAndPlan }) {
   const [stems, setStems] = useState<LabStem[]>([]);
   const [profileId, setProfileId] = useState(DEFAULT_LAB_PROFILE);
@@ -203,6 +212,7 @@ function BeatSlicerLabBody({
             buffer: null,
             error: STEM_FILE_TOO_LARGE_MESSAGE,
             inMix: false,
+            file: f,
           });
         } else {
           added.push({
@@ -213,6 +223,7 @@ function BeatSlicerLabBody({
             buffer: null,
             error: null,
             inMix: false,
+            file: f,
           });
           toDecode.push({ id, file: f });
         }
@@ -362,6 +373,35 @@ function BeatSlicerLabBody({
   }, [result, resultSourceId, source?.id, sourceBuffer, sourceKind, derive]);
   const duration = result?.duration ?? peaks?.duration ?? 0;
 
+  // Auto-Cut (host callback): enabled only for a finished analysis with sections and a song file.
+  const [cutRounding, setCutRounding] = useState<AutoCutRounding>("nearest");
+  const [cutReplace, setCutReplace] = useState(false);
+  const [cutBusy, setCutBusy] = useState(false);
+  const [cutOutcome, setCutOutcome] = useState<{ ok: boolean; message: string; warnings: string[] } | null>(null);
+  const cutSong = useMemo(() => pickAutoCutSong(stems), [stems]);
+  useEffect(() => {
+    setCutOutcome(null);
+  }, [result]);
+  const cutReady = autoCutReady(result, derived) && cutSong.song !== null && !analyzing;
+  const runAutoCut = useCallback(async () => {
+    if (!onAutoCut || cutBusy) return;
+    const built = buildAutoCutRequest(result, derived, stemsRef.current, { rounding: cutRounding, replaceExisting: cutReplace });
+    if (!built.ok) {
+      setCutOutcome({ ok: false, message: built.message, warnings: [] });
+      return;
+    }
+    setCutBusy(true);
+    setCutOutcome(null);
+    try {
+      const out = await onAutoCut(built.request);
+      setCutOutcome({ ok: out.ok, message: out.message, warnings: out.ok && out.warnings ? out.warnings : [] });
+    } catch (e) {
+      setCutOutcome({ ok: false, message: `Auto-Cut fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}`, warnings: [] });
+    } finally {
+      setCutBusy(false);
+    }
+  }, [onAutoCut, cutBusy, result, derived, cutRounding, cutReplace]);
+
   const span = VIEW_SPANS.find((v) => v.id === viewId)?.span ?? null;
   const view = viewWindow(duration, span, playhead);
   const xOf = (t: number) => ((t - view.start) / Math.max(1e-9, view.end - view.start)) * VB_W;
@@ -463,7 +503,7 @@ function BeatSlicerLabBody({
           <div>
             <h2>Beat-Slicer Labor</h2>
             <p>
-              Testseite fuer den StemBeatSlicer. Ein fertiger Song (MP3 oder WAV) reicht, Stems sind optional. Daten bleiben nur im Speicher und werden nicht ins Projekt geschrieben.
+              Testseite fuer den StemBeatSlicer. Ein fertiger Song (MP3 oder WAV) reicht, Stems sind optional. Die Analyse bleibt im Speicher. Nur der Auto-Cut Knopf schreibt ins Projekt (Song auf A1 und Schnitte).
             </p>
           </div>
           <button type="button" className="beat-lab-close" data-testid="beat-lab-close" aria-label="Schliessen" onClick={() => onClose?.()}>
@@ -684,6 +724,49 @@ function BeatSlicerLabBody({
                 ? `Frame Engine Plan: ${derived.frameSceneCount} Szenen bei ${LAB_PLAN_FPS} fps`
                 : (derived.frameNote ?? "Frame Engine Plan nicht moeglich.")}
             </p>
+          </section>
+        ) : null}
+
+        {onAutoCut ? (
+          <section className="beat-lab-section">
+            <div className="beat-lab-autocut" data-testid="beat-lab-autocut-block">
+              <div className="beat-lab-row">
+                <button type="button" className="primary" data-testid="beat-lab-autocut" disabled={!cutReady || cutBusy} onClick={() => void runAutoCut()}>
+                  {cutBusy ? "Auto-Cut laeuft" : "Auto-Cut"}
+                </button>
+                <label>
+                  Rundung
+                  <select data-testid="beat-lab-autocut-rounding" value={cutRounding} onChange={(e) => setCutRounding(e.target.value === "ceil" ? "ceil" : "nearest")}>
+                    <option value="nearest">Naechster Frame</option>
+                    <option value="ceil">Aufrunden</option>
+                  </select>
+                </label>
+                <label>
+                  <input type="checkbox" data-testid="beat-lab-autocut-replace" checked={cutReplace} onChange={(e) => setCutReplace(e.target.checked)} />
+                  Vorhandenes ersetzen
+                </label>
+              </div>
+              <p className="beat-lab-note" data-testid="beat-lab-autocut-hint">
+                Legt den Song auf Spur A1 und schneidet das Projekt nach den Abschnitten. Alles zusammen ist ein Rueckgaengig Schritt.
+              </p>
+              {cutSong.warning ? (
+                <p className="beat-lab-warn" data-testid="beat-lab-autocut-warning">
+                  {cutSong.warning}
+                </p>
+              ) : null}
+              {cutOutcome ? (
+                <p className={cutOutcome.ok ? "beat-lab-ok" : "beat-lab-warn"} data-testid="beat-lab-autocut-result" data-ok={cutOutcome.ok ? "1" : "0"}>
+                  {cutOutcome.message}
+                </p>
+              ) : null}
+              {cutOutcome && cutOutcome.warnings.length > 0 ? (
+                <ul className="beat-lab-warn" data-testid="beat-lab-autocut-warnings">
+                  {cutOutcome.warnings.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
           </section>
         ) : null}
 
