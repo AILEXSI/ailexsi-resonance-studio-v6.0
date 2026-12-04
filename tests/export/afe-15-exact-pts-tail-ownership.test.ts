@@ -128,7 +128,11 @@ describe("AFE-15 A–P exact-PTS tail ownership + final drain", () => {
     expect(text).toContain("decodeQueuePeak 40");
     expect(text).toContain("backpressureBlocked no");
     expect(text).toContain("stalledMs 3000");
-    expect(text).not.toMatch(/nearest|snap|dup|VIS|BLACK|paintFallback|allowSkip|ffmpeg|WASM|Mediabunny/i);
+    // Dump-ban: VIS / BLACK only as standalone words. The dump always prints the
+    // diagnostic field names `coldOpenAfterVis`, `visFrames`, `blackFrames`, which
+    // are ledger labels, not fallbacks (outdated substring ban, see PR).
+    expect(text).not.toMatch(/nearest|snap|dup|(?<![A-Za-z])VIS(?![A-Za-z])|(?<![A-Za-z])BLACK(?![A-Za-z])|paintFallback|allowSkip|ffmpeg|WASM|Mediabunny/i);
+    expect(text).toContain("coldOpenAfterVis no");
   });
 
   it("B. lifecycle OPEN_REQUEST → PTS_REGISTERED → FINAL_FLUSH_ARMED retains live identity", async () => {
@@ -457,7 +461,10 @@ describe("AFE-15 A–P exact-PTS tail ownership + final drain", () => {
       transactionComplete: false,
       stallPhase: "FINAL_FLUSH",
     });
-    expect(text).not.toMatch(/nearest|snap|dup|last-good|paintFallback|allowSkip|VIS|BLACK|ffmpeg|WASM|Mediabunny|HTMLVideo/i);
+    // Dump-ban: VIS / BLACK only as standalone words (see A above).
+    expect(text).not.toMatch(/nearest|snap|dup|last-good|paintFallback|allowSkip|(?<![A-Za-z])VIS(?![A-Za-z])|(?<![A-Za-z])BLACK(?![A-Za-z])|ffmpeg|WASM|Mediabunny|HTMLVideo/i);
+    expect(text).toContain("visFrames null");
+    expect(text).toContain("blackFrames null");
   });
 
   it("O. genuine drain when queue>0 after flush; one extra flush; no GOP recreate", async () => {
