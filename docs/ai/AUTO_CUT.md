@@ -14,8 +14,16 @@ Es wirft nie. Fehlercodes: `INVALID_INPUT`, `INVALID_OPTIONS`, `INVALID_POOL`, `
 sections, pool?)` baut die Eingabe aus den bestehenden Ergebnissen. `autoCutPlanHash(plan)` liefert einen
 Hash fuer Determinismus-Pruefungen (Lane a ist FNV-1a, Lane b eine eigene Mischung, nicht kryptografisch).
 Grenzen: hoechstens 4096 Szenen, 64 Eintraege pro `sceneIdsByLabel` Override, Pool-Asset-ID hoechstens
-256 Zeichen ohne Steuer-, Bidi- oder Nullbreite-Zeichen, Asset-Dauer hoechstens 24 h. `section.index`
-muss eindeutig und nicht negativ sein.
+256 Zeichen, Asset-Dauer hoechstens 24 h. `section.index` muss eindeutig und nicht negativ sein.
+
+Pool-IDs duerfen keine Zeichen der Unicode Klassen Cc (Steuerzeichen), Cf (Format: Bidi Marken wie U+061C, Joiner,
+Soft Hyphen U+00AD, U+2060 bis U+2064, U+206A bis U+206F, U+FFF9 bis U+FFFB, U+180E, Tag Zeichen), Zl und Zp (U+2028, U+2029)
+und kein U+034F enthalten (sonst `INVALID_POOL`). Dieselbe Klasse filtert den Ollama Szenen Planer. Die 24 h Grenze gilt fuer
+jeden Pool Eintrag, auch fuer Audio und fehlende Assets (Fehler statt stilles Ueberspringen).
+
+Die Auswahl eines Pool Assets pro Schnitt kostet O(log Pool): ein persistenter Segmentbaum ueber der ID Reihenfolge liefert
+das k-te passende Asset und den Rang des Vorgaengers, ohne pro Schnitt eine Liste zu bauen. Auswahl und Hashes sind
+identisch zur Listen Version (19 900 Schnitte mit 10 000 Pool Assets: Millisekunden statt 1,5 bis 12 Sekunden).
 
 ## Regeln
 
@@ -75,6 +83,22 @@ Fallback (`core/visualizer.ts`). Der Planer legt nichts auf die Timeline.
 Mit `SBS_MIX_WAV` (Full Mix als WAV, ausserhalb des Repos, zum Beispiel
 `ffmpeg -i song.mp3 -ac 2 -ar 48000 /tmp/autocut-wav/mix.wav`) laeuft ein zusaetzlicher Test und gibt die
 Schnittzahl pro Abschnitt aus. Ohne die Datei wird er uebersprungen. Es liegt keine Audiodatei im Repo.
+
+### Frame genau fuer den Export
+
+Der Export rendert Frame `i` bei `(i / fps) * 1000` ms und ein Clip gehoert zu allen Frames mit `Zeit >= startMs`. Die Plan Zeit eines
+Frames ist deshalb `floor((frame / fps) * 1000)` (`frameToMs`, derselbe Gleitkomma Ausdruck wie im Export). Frame `k` ist dann
+immer der erste Frame an oder nach seinem Schnitt. Vorher rundete `Math.round` auf ganze ms, und ein Teil der Schnitte (beim
+Echtsong 169 von 480) begann einen Frame zu spaet. Ein Test beweist das fuer jeden Frame bis 24 h bei 24, 25, 30 und 60 fps
+(und fuer weitere Raten bis 240 fps eine Stunde lang). Die Schnittstruktur (Anzahl der Schnitte) bleibt gleich, denn die
+Mindestlaenge pro Schnitt wird weiter mit gerundeten ms entschieden. Ein Schnitt kann dadurch 1 ms unter `minShotSec` liegen.
+Mit `timelineOffsetMs` gilt die Genauigkeit, wenn der Offset selbst auf einem Frame liegt. Die Plan Hashes haben sich damit
+absichtlich geaendert (Echtsong, 481 Schnitte): nearest `9d4f4b316f54375c` zu `6246467f608f4596`, ceil `9fac40487413ea4f`
+zu `8c7218e6cf6895af`.
+
+Ein Sonderfall: Bei 30 fps liegt der Export Zeitpunkt von Frame 3891 (und 7812) bei `129699.99999999999` ms statt 129700, weil
+`(i / fps) * 1000` in Gleitkomma knapp unter der ganzen Zahl landet. Mit gerundeten ms (129700) beginnt der Schnitt dort einen Frame
+zu spaet, mit `floor` (129699) nicht. Der Beweis Test deckt 24, 25, 30, 50 und 60 fps fuer jeden Frame bis 24 h ab.
 
 ## PR-B: Anwenden auf die Timeline (`applyAutoCut`)
 
@@ -202,3 +226,4 @@ Die Planung dauert beim echten Song etwa 1 ms und laeuft deshalb im Hauptthread 
   Auswahl und andere Ansichtsdaten erhalten bleiben.
 - `findExistingSong` laedt weiter die Blobs gleichnamiger Audio Assets, um die Groesse zu vergleichen: Assets tragen keine Groesse als
   Metadaten, der Blob Store hat keine reine Groessen Abfrage (offen).
+

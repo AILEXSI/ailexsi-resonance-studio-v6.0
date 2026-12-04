@@ -87,7 +87,8 @@ function checkInvariants(plan: AutoCutPlan, input: AutoCutInput): void {
     expect(s.index).toBe(i);
     expect(s.endFrame).toBeGreaterThan(s.startFrame);
     expect(s.durationMs).toBe(s.endMs - s.startMs);
-    expect(s.durationMs).toBeGreaterThanOrEqual(minMs);
+    // the cut structure is decided with rounded ms, the exact (floor) conversion can take 1 ms off a shot
+    expect(s.durationMs).toBeGreaterThanOrEqual(minMs - 1);
     if (i > 0) {
       expect(s.startFrame).toBe(shots[i - 1]!.endFrame);
       expect(s.startMs).toBe(shots[i - 1]!.endMs);
@@ -642,8 +643,15 @@ describe.skipIf(!mixAvailable)("auto cut planner: real full mix (local only, SBS
       const sha = nodeCrypto ? nodeCrypto.createHash("sha256").update(JSON.stringify(plan)).digest("hex").slice(0, 16) : "n/a";
       lines.push(`rounding=${rounding} bpm=${slicer.bpm?.toFixed(2)} shots=${plan.shots.length} min=${plan.stats.minShotMs}ms max=${plan.stats.maxShotMs}ms hash=${autoCutPlanHash(plan)} sha256=${sha}`);
       expect(plan.shots.length).toBe(481);
-      if (rounding === "nearest") expect(autoCutPlanHash(plan)).toBe("9d4f4b316f54375c");
-      if (rounding === "ceil") expect(autoCutPlanHash(plan)).toBe("9fac40487413ea4f");
+      // exporter proof: frame i is rendered at (i / fps) * 1000 ms and a cut owns the frames with time >= startMs
+      const fps = plan.options.fps;
+      const timeOf = (f: number) => (f / fps) * 1000;
+      const lateExact = plan.shots.filter((x) => timeOf(x.startFrame) < x.startMs || (x.startFrame > 0 && timeOf(x.startFrame - 1) >= x.startMs)).length;
+      const lateOld = plan.shots.filter((x) => x.startFrame / fps * 1000 < Math.round((x.startFrame * 1000) / fps)).length;
+      expect(lateExact).toBe(0);
+      lines.push(`  exporter frame check: late cuts now ${lateExact}, with the old Math.round conversion ${lateOld} of ${plan.shots.length - 1}`);
+      if (rounding === "nearest") expect(autoCutPlanHash(plan)).toBe("6246467f608f4596");
+      if (rounding === "ceil") expect(autoCutPlanHash(plan)).toBe("8c7218e6cf6895af");
       for (const s of plan.sections) {
         // Window on the summary (not only sectionIndex), so a duplicate index cannot mix two sections.
         const own = plan.shots.filter((x) => x.startMs >= s.startMs && x.endMs <= s.endMs);
