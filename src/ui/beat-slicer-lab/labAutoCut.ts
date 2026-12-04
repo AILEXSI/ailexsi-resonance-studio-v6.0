@@ -10,7 +10,7 @@ import type { LabDerived, LabStem } from "./labModel.ts";
 export type { AutoCutRequest, AutoCutRounding };
 
 /** What the host tells the Lab after a click: one German line, ok or error. */
-export type AutoCutHostOutcome = { ok: true; message: string } | { ok: false; message: string };
+export type AutoCutHostOutcome = { ok: true; message: string; warnings?: string[] } | { ok: false; message: string };
 
 export type AutoCutHandler = (request: AutoCutRequest) => Promise<AutoCutHostOutcome>;
 

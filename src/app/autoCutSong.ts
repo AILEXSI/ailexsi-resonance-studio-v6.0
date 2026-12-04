@@ -12,7 +12,11 @@
  *      (importFiles would add one entry per file and place the clip at the end of the lane), the
  *      history stack just gets the project from before the whole operation.
  * On any error the original session object is returned untouched (no history entry). An imported blob
- * that was already persisted is deleted again.
+ * that was already persisted is deleted again. The plan is checked against the song asset on every apply
+ * (options.song, AUTOCUT_SONG_MISMATCH), also in the dry run. A1 clips that touch the song range are
+ * trimmed like PR-B trims V1 (same id, `~r` for a split) when `replaceExisting` is set, otherwise the call fails
+ * with AUTOCUT_A1_BELEGT, also when the song already sits on A1. The ok result carries `cleanup()` for a result
+ * the caller throws away (it deletes the freshly persisted blob and revokes the object URL).
  *
  * The song on A1 is what makes VIS read the real analyser vector: Preview and export build the mix PCM from
  * project audio clips, and without a clip VIS would fall back to the 120 BPM metronome.
@@ -21,13 +25,14 @@
  */
 
 import { planAutoCut, type AutoCutInput, type AutoCutOptions, type AutoCutPlan, type AutoCutPoolAsset } from "../ai-video/autoCutPlanner";
-import { autoCutProject } from "../ai-video/autoCutApply";
+import { autoCutProject, type AutoCutApplyWarning } from "../ai-video/autoCutApply";
 import { importMediaFile, type ProbeFn } from "../core/media";
-import { clipEndMs, clipIsEnabled, clipIsLocked, type Clip, type MediaAsset, type Project } from "../core/models";
+import { applyNormalizedFades } from "../core/fades";
+import { clipEndMs, clipIsEnabled, clipIsLocked, sourceTimeAt, type Clip, type MediaAsset, type Project } from "../core/models";
 import { livingLinkedMate } from "../core/link";
 import { persistAssetBlob } from "../core/persistence";
 import { placeAsset, pushHistory } from "../core/timeline";
-import { applyAutoCut, type Session } from "./session";
+import { applyAutoCutDetailed, type Session } from "./session";
 
 export type AutoCutRounding = "nearest" | "ceil";
 
@@ -55,6 +60,7 @@ export type AutoCutSongErrorCode =
   | "AUTOCUT_A1_GESPERRT"
   | "AUTOCUT_A1_VERKNUEPFT"
   | "AUTOCUT_PLAN_FEHLER"
+  | "AUTOCUT_SPEICHER_FEHLER"
   | "AUTOCUT_ANWENDEN_FEHLER";
 
 export interface AutoCutSongError {
@@ -63,6 +69,8 @@ export interface AutoCutSongError {
 }
 
 export interface AutoCutSongReport {
+  /** German lines for the typed apply warnings (mute outside clips, VIS covered, V1 under V2). */
+  warnings: string[];
   songImported: boolean;
   songAlreadyOnA1: boolean;
   shots: number;
@@ -73,7 +81,16 @@ export interface AutoCutSongReport {
 }
 
 export type AutoCutSongOutcome =
-  | { ok: true; session: Session; message: string; report: AutoCutSongReport }
+  | {
+      ok: true;
+      session: Session;
+      message: string;
+      report: AutoCutSongReport;
+      /** German warning lines, also in `report.warnings`. */
+      warnings: string[];
+      /** Undo the side effects outside the project when the caller discards this result (blob in the store, object URL). Idempotent. */
+      cleanup: () => Promise<void>;
+    }
   | { ok: false; session: Session; error: AutoCutSongError; message: string };
 
 const DURATION_TOLERANCE_MS = 20;
@@ -98,7 +115,69 @@ const APPLY_ERRORS: Readonly<Record<string, string>> = {
   AUTOCUT_TARGET_LOCKED: "Ein gesperrter Clip liegt im Schnittbereich. Bitte erst entsperren.",
   AUTOCUT_TARGET_LINKED: "Ein Clip im Schnittbereich ist mit einem Audio Clip verknuepft. Bitte erst trennen oder entfernen.",
   AUTOCUT_ID_COLLISION: "Eine ID ist im Projekt schon vergeben. Bitte Vorhandenes ersetzen waehlen oder die alten Auto-Cut Objekte entfernen.",
+  AUTOCUT_SONG_MISMATCH: "Der Schnittplan passt nicht zur Song Datei im Projekt (andere Laenge oder Song fehlt). Bitte die Datei analysieren, die auf A1 liegen soll.",
+  AUTOCUT_CLIP_NOT_SANITARY: "Ein neuer Clip waere beim Laden des Projekts veraendert worden. Es wurde nichts angewendet.",
 };
+
+const SPEICHER_TEXT =
+  "Der Song konnte nicht im Projektspeicher abgelegt werden. Bitte freien Speicherplatz pruefen und noch einmal versuchen. Das Projekt wurde nicht veraendert.";
+
+/** German lines for the typed apply warnings. No dashes, plain sentences. */
+export function warningLines(warnings: readonly AutoCutApplyWarning[]): string[] {
+  const out: string[] = [];
+  for (const w of warnings) {
+    if (w.code === "AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS") {
+      out.push(`Spur V1 wurde stumm geschaltet. Dadurch sind auch ${w.count} eigene Video Clips mit Ton ausserhalb des Schnittbereichs stumm.`);
+    } else if (w.code === "AUTOCUT_VIS_COVERED_BY_V1") {
+      out.push(`${w.count} Clips auf V1 liegen ueber VIS Schnitten. Dort ist der Clip zu sehen, nicht das VIS Bild.`);
+    } else if (w.code === "AUTOCUT_VIS_COVERED_BY_V2") {
+      out.push(`${w.count} Clips auf V2 liegen ueber VIS Schnitten. Dort ist der Clip zu sehen, nicht das VIS Bild.`);
+    } else if (w.code === "AUTOCUT_V1_UNDER_V2") {
+      out.push(`${w.count} Clips auf V2 liegen vor neuen Schnitten auf V1 und verdecken sie.`);
+    } else if (w.code === "AUTOCUT_SONG_NOT_VERIFIED") {
+      out.push("Der Schnittplan wurde nicht gegen den Song geprueft.");
+    }
+  }
+  return out;
+}
+
+/**
+ * Clears `[rs, re)` on one audio lane the way PR-B clears V1: clips inside are removed, clips that stick out are trimmed and
+ * keep their id, a clip spanning the whole range is split and the right part gets `<id>~r`. Pure, never mutates.
+ */
+export function trimLaneRange(clips: readonly Clip[], hits: readonly Clip[], rs: number, re: number): { clips: Clip[]; removed: number; trimmed: number } | { collision: string } {
+  const hit = new Set(hits.map((c) => c.id));
+  const ids = new Set(clips.map((c) => c.id));
+  const out: Clip[] = [];
+  let removed = 0;
+  let trimmed = 0;
+  for (const c of clips) {
+    if (!hit.has(c.id)) {
+      out.push(c);
+      continue;
+    }
+    const end = clipEndMs(c);
+    const pieces: Clip[] = [];
+    if (c.startMs < rs) pieces.push(applyNormalizedFades({ ...c, durationMs: rs - c.startMs, sourceOutMs: sourceTimeAt(c, rs) }));
+    if (end > re) {
+      const rightId = c.startMs < rs ? `${c.id}~r` : c.id;
+      if (rightId !== c.id && ids.has(rightId)) return { collision: rightId };
+      pieces.push(applyNormalizedFades({ ...c, id: rightId, startMs: re, durationMs: end - re, sourceInMs: sourceTimeAt(c, re) }));
+    }
+    if (pieces.length === 0) removed += 1;
+    else {
+      trimmed += 1;
+      out.push(...pieces);
+    }
+  }
+  return { clips: out, removed, trimmed };
+}
+
+/** The session after a finished Auto-Cut applied onto the CURRENT session, or null when the project changed meanwhile. */
+export function mergeAutoCutResult(current: Session, before: Session, result: Session): Session | null {
+  if (current.project !== before.project || current.history !== before.history) return null;
+  return { ...current, project: result.project, history: result.history, status: result.status, error: null };
+}
 
 function failure(session: Session, code: string, message: string): AutoCutSongOutcome {
   return { ok: false, session, error: { code, message }, message };
@@ -180,7 +259,7 @@ export async function applySongAndAutoCut(
   }
 
   // 1. probe the song (does not touch the project) and dedupe. The song asset id and duration are known
-  // from here on, so every later plan or apply call can be checked against them.
+  // from here on, so every later plan or apply call is checked against them (options.song).
   let candidate: MediaAsset;
   try {
     candidate = await importMediaFile(request.song.file, probe);
@@ -219,53 +298,74 @@ export async function applySongAndAutoCut(
     return fail("AUTOCUT_PLAN_FEHLER", PLAN_ERRORS[planned.error.code] ?? `Planungsfehler: ${planned.error.code}`);
   }
   const plan: AutoCutPlan = planned.plan;
+  const songOption = { assetId: asset.id, durationMs: asset.durationMs };
 
-  // 3. dry run of the apply, typed error before anything is imported
-  const dry = autoCutProject(project, plan, { replaceExisting: request.replaceExisting });
+  // 3. dry run of the apply, typed error before anything is imported. The song check is on: the candidate asset is
+  // part of the dry run project, so a plan that does not fit the song is refused here as well.
+  const dryProject: Project = existing ? project : { ...project, assets: [...project.assets, candidate] };
+  const dry = autoCutProject(dryProject, plan, { replaceExisting: request.replaceExisting, song: songOption });
   if (!dry.ok) {
     release();
     return fail(dry.error.code, APPLY_ERRORS[dry.error.code] ?? `Anwenden nicht moeglich: ${dry.error.code}`);
   }
 
-  // A1 must be free in the song range, except for this very song.
+  // A1 must be free in the song range, except for this very song. Other A1 clips are trimmed (replaceExisting) or refuse the call,
+  // also when the song is already on A1.
   let workProject: Project = project;
-  if (!alreadyOnA1) {
+  {
     const songEnd = asset.durationMs;
-    const hits = project.clips.filter((c) => c.trackId === "A1" && c.startMs < songEnd && clipEndMs(c) > 0);
+    const hits = project.clips.filter((c) => c.trackId === "A1" && c.id !== alreadyOnA1?.id && c.startMs < songEnd && clipEndMs(c) > 0);
     if (hits.length > 0) {
       if (!request.replaceExisting) {
-        if (!existing) revoke(candidate);
+        release();
         return plainFailure(session, "AUTOCUT_A1_BELEGT", "Spur A1 ist im Songbereich nicht leer. Haken bei Vorhandenes ersetzen setzen oder A1 leeren.");
       }
       for (const c of hits) {
         if (clipIsLocked(c)) {
-          if (!existing) revoke(candidate);
+          release();
           return plainFailure(session, "AUTOCUT_A1_GESPERRT", "Ein gesperrter Clip liegt auf A1. Bitte erst entsperren.");
         }
         if (livingLinkedMate(project, c.id)) {
-          if (!existing) revoke(candidate);
+          release();
           return plainFailure(session, "AUTOCUT_A1_VERKNUEPFT", "Ein Clip auf A1 ist mit einem Video Clip verknuepft. Bitte erst trennen oder entfernen.");
         }
       }
-      const drop = new Set(hits.map((c) => c.id));
-      workProject = { ...project, clips: project.clips.filter((c) => !drop.has(c.id)) };
+      const cleared = trimLaneRange(project.clips, hits, 0, songEnd);
+      if ("collision" in cleared) {
+        release();
+        return fail("AUTOCUT_ID_COLLISION", APPLY_ERRORS["AUTOCUT_ID_COLLISION"]!);
+      }
+      workProject = { ...project, clips: cleared.clips };
     }
   }
 
   // 4. place the song on A1 at 0 (no history entry of its own)
   let persistedBlobId: string | null = null;
+  let cleaned = false;
+  const cleanup = async (): Promise<void> => {
+    if (cleaned) return;
+    cleaned = true;
+    if (persistedBlobId) await session.store.delete(persistedBlobId).catch(() => undefined);
+    if (!existing) revoke(candidate);
+  };
   if (!alreadyOnA1) {
     if (!existing) {
       if (!candidate.missing) {
-        await persistAssetBlob(session.store, candidate, request.song.file);
-        persistedBlobId = candidate.blobId;
+        try {
+          await persistAssetBlob(session.store, candidate, request.song.file);
+          persistedBlobId = candidate.blobId;
+        } catch {
+          // quota or store failure: nothing in the project, give the URL back, drop a half written record, fixed German text
+          await session.store.delete(candidate.blobId).catch(() => undefined);
+          revoke(candidate);
+          return fail("AUTOCUT_SPEICHER_FEHLER", SPEICHER_TEXT);
+        }
       }
       workProject = { ...workProject, assets: [...workProject.assets, candidate] };
     }
     const placed = placeAsset(workProject, asset.id, "A1", 0);
     if (placed.error || !placed.clip) {
-      if (persistedBlobId) await session.store.delete(persistedBlobId).catch(() => undefined);
-      if (!existing) revoke(candidate);
+      await cleanup();
       return fail("AUTOCUT_ANWENDEN_FEHLER", `Der Song konnte nicht auf A1 gelegt werden: ${placed.error ?? "unbekannt"}`);
     }
     workProject = placed.project;
@@ -273,14 +373,17 @@ export async function applySongAndAutoCut(
 
   // 5. apply the plan on the project with the song, then collapse to ONE history entry
   const working: Session = { ...session, project: workProject };
-  const applied = applyAutoCut(working, plan, { replaceExisting: request.replaceExisting });
-  if (applied.history === working.history) {
-    if (persistedBlobId) await session.store.delete(persistedBlobId).catch(() => undefined);
-    if (!existing && !alreadyOnA1) revoke(candidate);
-    const code = (applied.error ?? "").split(":")[0] ?? "";
+  const detailed = applyAutoCutDetailed(working, plan, { replaceExisting: request.replaceExisting, song: songOption });
+  const applied = detailed.session;
+  if (applied.history === working.history || !detailed.summary) {
+    await cleanup();
+    const code = detailed.error?.code ?? (applied.error ?? "").split(":")[0] ?? "";
     return fail(code || "AUTOCUT_ANWENDEN_FEHLER", APPLY_ERRORS[code] ?? `Anwenden nicht moeglich: ${applied.error ?? "unbekannt"}`);
   }
+  // the warnings of the apply that really ran (passed through from the session), not of the dry run
+  const warnings = warningLines(detailed.summary.warnings);
   const report: AutoCutSongReport = {
+    warnings,
     songImported: !alreadyOnA1 && !existing,
     songAlreadyOnA1: Boolean(alreadyOnA1),
     shots: plan.stats.shotCount,
@@ -296,5 +399,5 @@ export async function applySongAndAutoCut(
     status: message,
     error: null,
   };
-  return { ok: true, session: finalSession, message, report };
+  return { ok: true, session: finalSession, message, report, warnings, cleanup };
 }

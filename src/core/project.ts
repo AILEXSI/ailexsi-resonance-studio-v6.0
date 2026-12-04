@@ -106,7 +106,7 @@ function sanitizeAsset(raw: unknown): MediaAsset | null {
   };
 }
 
-function sanitizeClip(raw: unknown): Clip | null {
+export function sanitizeClip(raw: unknown): Clip | null {
   if (!raw || typeof raw !== "object") return null;
   const c = raw as Record<string, unknown>;
   if (typeof c.id !== "string" || typeof c.assetId !== "string") return null;

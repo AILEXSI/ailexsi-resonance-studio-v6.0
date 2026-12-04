@@ -36,9 +36,17 @@ export const AUTO_CUT_VERSION = "autocut-1.0.0";
 
 export const MAX_AUTO_CUT_BEATS = 200_000;
 export const MAX_AUTO_CUT_SECTIONS = 4096;
+export const MAX_AUTO_CUT_SCENES = 4096;
 export const MAX_AUTO_CUT_POOL = 10_000;
+export const MAX_AUTO_CUT_SHOTS = 20_000;
 export const MAX_AUTO_CUT_FPS = 240;
 export const MAX_AUTO_CUT_OFFSET_MS = 24 * 60 * 60 * 1000;
+/** Maximum length of a pool asset id (characters). */
+export const MAX_AUTO_CUT_ASSET_ID = 256;
+/** Maximum duration of a pool asset (24 h, same cap as timelineOffsetMs). */
+export const MAX_AUTO_CUT_ASSET_DURATION_MS = MAX_AUTO_CUT_OFFSET_MS;
+/** Maximum length of a sceneIdsByLabel override list. */
+export const MAX_AUTO_CUT_SCENE_IDS = 64;
 const EPS = 1e-6;
 
 export type AutoCutRounding = "nearest" | "ceil";
@@ -53,7 +61,8 @@ export type AutoCutErrorCode =
   | "POOL_EMPTY"
   | "NO_BEATS"
   | "NO_SECTIONS"
-  | "TOO_SHORT";
+  | "TOO_SHORT"
+  | "TOO_MANY_SHOTS";
 
 export interface AutoCutError {
   code: AutoCutErrorCode;
@@ -261,7 +270,10 @@ export function rand01(seed: number): number {
   return (seed >>> 0) / 4294967296;
 }
 
-/** Two 32 bit FNV-1a lanes over the JSON of a plan, as 16 hex chars. For determinism checks. */
+/**
+ * 16 hex chars over the JSON of a plan, for determinism checks (not cryptographic, not for integrity).
+ * Lane a is FNV-1a. Lane b is a custom positional mix (`b ^ (c + i)`, multiplier 0x85ebca6b), not FNV-1a.
+ */
 export function autoCutPlanHash(plan: AutoCutPlan): string {
   const text = JSON.stringify(plan);
   let a = 0x811c9dc5;
@@ -285,8 +297,14 @@ export function timeToFrame(sec: number, fps: number, rounding: AutoCutRounding)
   return (rounding === "ceil" ? Math.ceil(f - 1e-9) : Math.round(f)) + 0;
 }
 
-function frameToMs(frame: number, fps: number): number {
-  return Math.round((frame * 1000) / fps) + 0;
+/**
+ * Project ms of the start of `frame`, exact for the exporter. The exporter renders frame i at `(i / fps) * 1000` ms (same float
+ * expression, webcodecs.ts) and a clip owns every frame with `time >= startMs`. With `floor` of that very value frame k is
+ * the first frame at or after its own cut: `time_k >= floor(time_k)` and `time_(k-1) = time_k - 1000/fps < floor(time_k)`
+ * for every fps up to 240 (the step is at least 4 ms, the fraction below 1 ms). `Math.round` put 167 of 480 real cuts one frame late.
+ */
+export function frameToMs(frame: number, fps: number): number {
+  return Math.floor((frame / fps) * 1000) + 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +313,17 @@ function frameToMs(frame: number, fps: number): number {
 
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const isInt = (v: unknown): v is number => isNum(v) && Number.isInteger(v);
+
+/** C0, C1, bidi and zero-width characters (same set as the scene planner). No /g (test is stateless). */
+/**
+ * Control (Cc), format (Cf, incl. bidi marks, joiners, soft hyphen, tag chars), line and paragraph separators (Zl, Zp),
+ * plus U+034F (combining grapheme joiner, category Mn, invisible). No `g` flag: `.test` keeps no lastIndex state.
+ */
+const UNSAFE_POOL_ID_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f]/u;
+
+function isInvalidPoolId(id: string): boolean {
+  return id.length === 0 || id.length > MAX_AUTO_CUT_ASSET_ID || UNSAFE_POOL_ID_CHARS.test(id);
+}
 
 function resolveOptions(raw: AutoCutOptions | undefined): { ok: true; value: ResolvedAutoCutOptions } | { ok: false; error: AutoCutError } {
   const bad = (message: string) => ({ ok: false as const, error: { code: "INVALID_OPTIONS" as const, message } });
@@ -338,6 +367,10 @@ function resolveOptions(raw: AutoCutOptions | undefined): { ok: true; value: Res
   const sceneIdsByLabel = {} as Record<AutoCutLabel, VisualizerSceneId[]>;
   for (const label of AUTO_CUT_LABELS) {
     const override = o.sceneIdsByLabel?.[label];
+    if (override !== undefined) {
+      if (!Array.isArray(override) || override.length === 0) return bad(`sceneIdsByLabel.${label} must be a non-empty list`);
+      if (override.length > MAX_AUTO_CUT_SCENE_IDS) return bad(`sceneIdsByLabel.${label} has more than ${MAX_AUTO_CUT_SCENE_IDS} entries`);
+    }
     const list: readonly string[] = override ?? DEFAULT_SCENE_IDS_BY_LABEL[label];
     if (!Array.isArray(list) || list.length === 0) return bad(`sceneIdsByLabel.${label} must be a non-empty list`);
     for (const id of list) {
@@ -434,20 +467,26 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
     beatPos.push(b.beatPosition);
   }
 
-  // Sections: known labels, finite, contiguous, covering [0, duration].
+  // Sections: known labels, finite, contiguous, covering [0, duration]. Indexes are unique and >= 0.
+  const seenSectionIndex = new Set<number>();
   for (let i = 0; i < sections.length; i++) {
     const s = sections[i];
     if (!s || !isNum(s.startTime) || !isNum(s.endTime) || !(s.endTime > s.startTime) || s.startTime < 0) {
       return fail("INVALID_INPUT", `section ${i} has invalid times`);
     }
     if (!(AUTO_CUT_LABELS as readonly string[]).includes(s.label)) return fail("INVALID_INPUT", `section ${i} has an unknown label`);
-    if (!isInt(s.index)) return fail("INVALID_INPUT", `section ${i} has an invalid index`);
+    if (!isInt(s.index) || s.index < 0) return fail("INVALID_INPUT", `section ${i} has an invalid index`);
+    if (seenSectionIndex.has(s.index)) return fail("INVALID_INPUT", `section ${i} has a duplicate index`);
+    seenSectionIndex.add(s.index);
     if (i > 0 && Math.abs(s.startTime - sections[i - 1]!.endTime) > EPS) return fail("INVALID_INPUT", `section ${i} is not contiguous`);
   }
   if (Math.abs(sections[0]!.startTime) > EPS) return fail("INVALID_INPUT", "sections must start at 0");
   if (Math.abs(sections[sections.length - 1]!.endTime - duration) > 1e-3) return fail("INVALID_INPUT", "sections must end at the song duration");
 
-  const scenes = input.scenes ?? [];
+  const scenesIn = input.scenes;
+  if (scenesIn !== undefined && !Array.isArray(scenesIn)) return fail("INVALID_INPUT", "scenes must be an array");
+  if (scenesIn !== undefined && scenesIn.length > MAX_AUTO_CUT_SCENES) return fail("INVALID_INPUT", "too many scenes");
+  const scenes = scenesIn ?? [];
   const sceneStarts: number[] = [];
   let prevScene = -Infinity;
   for (let i = 0; i < scenes.length; i++) {
@@ -469,21 +508,123 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
   let missingCount = 0;
   for (let i = 0; i < poolIn.length; i++) {
     const a = poolIn[i];
-    if (!a || typeof a.id !== "string" || a.id.length === 0 || !isNum(a.durationMs) || a.durationMs < 0) {
+    if (!a || typeof a.id !== "string" || !isNum(a.durationMs) || a.durationMs < 0) {
       return fail("INVALID_POOL", `pool asset ${i} is invalid`);
     }
+    if (isInvalidPoolId(a.id)) return fail("INVALID_POOL", `pool asset ${i} has an invalid id`);
     if (a.kind !== "video" && a.kind !== "image" && a.kind !== "audio") return fail("INVALID_POOL", `pool asset ${i} has an unknown kind`);
-    if (seenIds.has(a.id)) return fail("INVALID_POOL", `pool asset id ${a.id} is duplicated`);
+    if (seenIds.has(a.id)) return fail("INVALID_POOL", `pool asset ${i} has a duplicated id`);
     seenIds.add(a.id);
+    // Every entry is bounded, also audio and missing ones that are never used (fail closed, no silent skip).
+    if (a.durationMs > MAX_AUTO_CUT_ASSET_DURATION_MS) return fail("INVALID_POOL", `pool asset ${i} is longer than 24 h`);
     if (a.kind === "audio") continue;
     if (a.missing === true) {
       missingCount += 1;
       continue;
     }
-    if (a.durationMs <= 0) return fail("INVALID_POOL", `pool asset ${a.id} has no duration`);
+    if (a.durationMs <= 0) return fail("INVALID_POOL", `pool asset ${i} has no duration`);
     pool.push({ id: a.id, kind: a.kind, durationMs: Math.round(a.durationMs) });
   }
   pool.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  const images: typeof pool = [];
+  const videosById: typeof pool = [];
+  for (const a of pool) {
+    if (a.kind === "image") images.push(a);
+    else videosById.push(a);
+  }
+  const videosByDur = videosById.slice().sort((x, y) => x.durationMs - y.durationMs || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  const lowerBoundDur = (durMs: number): number => {
+    let lo = 0;
+    let hi = videosByDur.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (videosByDur[mid]!.durationMs < durMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  // Candidate picking without per-shot lists (R1b). The candidates of a shot are all images plus the videos that are at
+  // least as long as the shot, in id order (= pool order). A persistent segment tree over the pool index holds one version per
+  // "videos from position f of the duration order": version[f] = images + videosByDur[f..]. The k-th candidate in id order
+  // and the rank of the previous asset are O(log pool) lookups, so a pick costs O(log pool) instead of O(pool).
+  const poolIndexOf = new Map<string, number>();
+  pool.forEach((a, idx) => poolIndexOf.set(a.id, idx));
+  const treeSize = Math.max(1, pool.length);
+  const treeCap = (pool.length + 1) * (Math.ceil(Math.log2(treeSize)) + 2) + 2;
+  const tLeft = new Int32Array(treeCap);
+  const tRight = new Int32Array(treeCap);
+  const tCount = new Int32Array(treeCap);
+  let tNodes = 1; // node 0 is the empty tree
+  const treeInsert = (root: number, pos: number): number => {
+    const top = tNodes++;
+    let cur = top;
+    let node = root;
+    let lo = 0;
+    let hi = treeSize - 1;
+    for (;;) {
+      tCount[cur] = tCount[node]! + 1;
+      if (lo === hi) break;
+      const mid = (lo + hi) >>> 1;
+      const next = tNodes++;
+      if (pos <= mid) {
+        tLeft[cur] = next;
+        tRight[cur] = tRight[node]!;
+        node = tLeft[node]!;
+        hi = mid;
+      } else {
+        tLeft[cur] = tLeft[node]!;
+        tRight[cur] = next;
+        node = tRight[node]!;
+        lo = mid + 1;
+      }
+      cur = next;
+    }
+    return top;
+  };
+  const treeKth = (root: number, k: number): number => {
+    let node = root;
+    let lo = 0;
+    let hi = treeSize - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const l = tLeft[node]!;
+      if (k < tCount[l]!) {
+        node = l;
+        hi = mid;
+      } else {
+        k -= tCount[l]!;
+        node = tRight[node]!;
+        lo = mid + 1;
+      }
+    }
+    return lo;
+  };
+  /** Number of entries with pool index < pos. */
+  const treeCountLess = (root: number, pos: number): number => {
+    let node = root;
+    let lo = 0;
+    let hi = treeSize - 1;
+    let n = 0;
+    while (node !== 0 && lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (pos <= mid) {
+        node = tLeft[node]!;
+        hi = mid;
+      } else {
+        n += tCount[tLeft[node]!]!;
+        node = tRight[node]!;
+        lo = mid + 1;
+      }
+    }
+    return n;
+  };
+  const versions: number[] = new Array<number>(videosByDur.length + 1).fill(0);
+  if (pool.length > 0) {
+    let base = 0;
+    for (const a of images) base = treeInsert(base, poolIndexOf.get(a.id)!);
+    versions[videosByDur.length] = base;
+    for (let f = videosByDur.length - 1; f >= 0; f--) versions[f] = treeInsert(versions[f + 1]!, poolIndexOf.get(videosByDur[f]!.id)!);
+  }
   if (missingCount > 0) warnings.push(`POOL_ASSET_MISSING:${missingCount}`);
   if (opt.sourceMode === "pool" && pool.length === 0) return fail("POOL_EMPTY", "sourceMode pool needs at least one usable video or image asset");
   const sourceModeUsed: "vis" | "pool" = opt.sourceMode === "vis" ? "vis" : pool.length > 0 ? "pool" : "vis";
@@ -492,7 +633,10 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
   const frameOf = (t: number) => timeToFrame(t, fps, rounding);
   const msOfFrame = (f: number) => frameToMs(f, fps);
   const minShotMs = Math.round(opt.minShotSec * 1000);
-  const shotMsBetween = (t0: number, t1: number) => msOfFrame(frameOf(t1)) - msOfFrame(frameOf(t0));
+  // The minimum shot rule decides with the rounded frame length (as before the exact conversion), so the cut structure and
+  // the shot count do not depend on the 1 ms floor of `frameToMs`. A shot can end up 1 ms below `minShotSec`.
+  const roundedMsOfFrame = (f: number) => Math.round((f * 1000) / fps);
+  const shotMsBetween = (t0: number, t1: number) => roundedMsOfFrame(frameOf(t1)) - roundedMsOfFrame(frameOf(t0));
 
   // Segment boundaries: interior section starts snap to the nearest beat.
   const segsRaw: Seg[] = sections.map((s, i) => ({
@@ -587,6 +731,7 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
     const seg = segs[si]!;
     const startBeat = nearestIndex(beatT, seg.startT);
     bounds.push({ t: seg.startT, seg: si, beatIndex: Math.abs(beatT[startBeat]! - seg.startT) < EPS ? startBeat : null });
+    if (bounds.length > MAX_AUTO_CUT_SHOTS) return fail("TOO_MANY_SHOTS", `more than ${MAX_AUTO_CUT_SHOTS} shots`);
     // Interior beats: strictly inside (startT, endT).
     const first = upperBound(beatT, seg.startT + EPS);
     let hi = upperBound(beatT, seg.endT - EPS) - 1;
@@ -614,6 +759,7 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
       if (shotMsBetween(beatT[j]!, seg.endT) < minShotMs) break;
       cur = beatT[j]!;
       bounds.push({ t: cur, seg: si, beatIndex: j });
+      if (bounds.length > MAX_AUTO_CUT_SHOTS) return fail("TOO_MANY_SHOTS", `more than ${MAX_AUTO_CUT_SHOTS} shots`);
     }
   }
 
@@ -622,6 +768,9 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
   const endFrame = frameOf(duration);
   let fillerCount = 0;
   const shots: AutoCutShot[] = [];
+  const firstStartMs: number[] = Array.from({ length: segs.length }, () => 0);
+  const lastEndMs: number[] = Array.from({ length: segs.length }, () => 0);
+  const shotCountBySeg: number[] = Array.from({ length: segs.length }, () => 0);
   let prevSceneId: VisualizerSceneId | null = null;
   let prevAsset: string | null = null;
   for (let i = 0; i < bounds.length; i++) {
@@ -638,11 +787,18 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
 
     let source: AutoCutSource | null = null;
     if (sourceModeUsed === "pool") {
-      const fitting = pool.filter((a) => a.kind === "image" || a.durationMs >= durMs);
-      if (fitting.length > 0) {
-        const nonRepeat = fitting.length > 1 ? fitting.filter((a) => a.id !== prevAsset) : fitting;
-        const cand = nonRepeat.length > 0 ? nonRepeat : fitting;
-        const pick = cand[Math.floor(rand01(seedFrom(opt.seed, i, 1, sf)) * cand.length)]!;
+      const from = lowerBoundDur(durMs);
+      const root = versions[from]!;
+      const n = tCount[root]!;
+      if (n > 0) {
+        // Same choice as filtering the id ordered candidate list: drop the previous asset when there is a choice.
+        const prevIdx = prevAsset === null ? undefined : poolIndexOf.get(prevAsset);
+        const prevRank = n > 1 && prevIdx !== undefined ? treeCountLess(root, prevIdx) : -1;
+        const prevIn = prevRank >= 0 && prevRank < n && treeKth(root, prevRank) === prevIdx;
+        const m = prevIn ? n - 1 : n;
+        let k = Math.floor(rand01(seedFrom(opt.seed, i, 1, sf)) * m);
+        if (prevIn && k >= prevRank) k += 1;
+        const pick = pool[treeKth(root, k)]!;
         if (pick.kind === "image") {
           source = { kind: "image", assetId: pick.id, sourceInMs: 0, sourceOutMs: durMs };
         } else {
@@ -663,6 +819,8 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
       prevSceneId = sceneId;
       source = { kind: "vis", sceneId };
     }
+    const startMsAbs = opt.timelineOffsetMs + startMs;
+    const endMsAbs = opt.timelineOffsetMs + endMs;
     shots.push({
       index: i,
       sectionIndex: seg.sectionIndex,
@@ -672,13 +830,16 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
       endSec: endT,
       startFrame: sf,
       endFrame: ef,
-      startMs: opt.timelineOffsetMs + startMs,
-      endMs: opt.timelineOffsetMs + endMs,
+      startMs: startMsAbs,
+      endMs: endMsAbs,
       durationMs: durMs,
       startBeatIndex: b.beatIndex,
       energy,
       source,
     });
+    if (shotCountBySeg[b.seg] === 0) firstStartMs[b.seg] = startMsAbs;
+    lastEndMs[b.seg] = endMsAbs;
+    shotCountBySeg[b.seg]! += 1;
   }
   if (fillerCount > 0) warnings.push(`VIS_FILLER:${fillerCount}`);
 
@@ -692,16 +853,13 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
     if (s.durationMs > maxMs) maxMs = s.durationMs;
     if (s.lane === "VIS") visShots += 1;
   }
-  const summaries: AutoCutSectionSummary[] = segs.map((seg, si) => {
-    const own = shots.filter((s) => bounds[s.index]!.seg === si);
-    return {
-      sectionIndex: seg.sectionIndex,
-      label: seg.label,
-      startMs: own[0]!.startMs,
-      endMs: own[own.length - 1]!.endMs,
-      shotCount: own.length,
-    };
-  });
+  const summaries: AutoCutSectionSummary[] = segs.map((seg, si) => ({
+    sectionIndex: seg.sectionIndex,
+    label: seg.label,
+    startMs: firstStartMs[si]!,
+    endMs: lastEndMs[si]!,
+    shotCount: shotCountBySeg[si]!,
+  }));
 
   return {
     ok: true,
