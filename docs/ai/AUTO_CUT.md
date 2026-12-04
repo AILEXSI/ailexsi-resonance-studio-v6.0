@@ -99,3 +99,94 @@ zu `8c7218e6cf6895af`.
 Ein Sonderfall: Bei 30 fps liegt der Export Zeitpunkt von Frame 3891 (und 7812) bei `129699.99999999999` ms statt 129700, weil
 `(i / fps) * 1000` in Gleitkomma knapp unter der ganzen Zahl landet. Mit gerundeten ms (129700) beginnt der Schnitt dort einen Frame
 zu spaet, mit `floor` (129699) nicht. Der Beweis Test deckt 24, 25, 30, 50 und 60 fps fuer jeden Frame bis 24 h ab.
+
+## PR-B: Anwenden auf die Timeline (`applyAutoCut`)
+
+Modul `src/ai-video/autoCutApply.ts` (reine Projekt Umformung, `autoCutProject`) und `applyAutoCut(session, plan, options)`
+in `src/app/session.ts`. Genau ein `withHistory` Aufruf, also ein Undo Schritt. Tests `tests/ai-video/auto-cut-apply.test.ts`.
+Gestapelt auf PR #32. Keine Schema Aenderung (`schemaVersion` bleibt 5): VIS Events und Clips sind bestehende Felder. Einzige
+Aenderung ausserhalb: `sanitizeVisualizerEvent` in `core/project.ts` ist jetzt exportiert (gleiche Regeln wie beim Laden).
+
+### Was geschrieben wird
+
+- VIS Schnitte werden `visualizer.events` (sortiert, ohne Ueberlappung). VIS wird dabei eingeschaltet und nicht stumm.
+  Ein altes VIS Fenster oder der Standard Fallback ohne Events fallen ausserhalb des Bereichs weg, sobald Events existieren.
+- Medien Schnitte werden Clips auf V1 mit eigenem `sourceInMs`/`sourceOutMs`, Rate 1, harte Schnitte, keine Transitions.
+  A Spuren, Transitions, Marker, Playhead und IN/OUT bleiben unberuehrt. Der Song kommt in PR-C auf A1.
+- Videos mit eigenem Ton haetten keinen verknuepften A Clip und wuerden neben dem Song mitspielen. Darum wird V1 stumm
+  geschaltet (`silenceMediaAudio`, Standard an): das Bild bleibt, nur der Ton der Clips fehlt. Nur wenn wirklich ein Video
+  mit Ton gesetzt wird und V1 nicht schon stumm ist. Mit `silenceMediaAudio: false` bleibt V1 wie sie ist.
+- IDs sind deterministisch: `ac_ve_<tag>_<i>` und `ac_clip_<tag>_<i>`, `<tag>` ist ein Hash der Schnitte. So sind erzeugte
+  Objekte erkennbar (`isAutoCutId`). Ein ID Konflikt bricht ab.
+- `updatedAt` bleibt, ausser der Aufrufer gibt `stamp` (ISO Zeit) mit. Im Modul gibt es keine Uhr und keinen Zufall.
+
+### Plan Pruefung und Fehler
+
+Der Plan wird vor dem Schreiben neu geprueft (Version, Index, ganze ms, lueckenlos, Spur passt zur Quelle, Szenen ID im
+Katalog, Asset da, nicht fehlend, richtige Art, Fenster im Asset). Bei jedem Fehler bleibt das Projekt gleich, es gibt keinen
+History Eintrag, nur `session.error` mit `CODE: Text`. Codes: `AUTOCUT_INVALID_PLAN`, `AUTOCUT_INVALID_OPTIONS`,
+`AUTOCUT_ASSET_MISSING`, `AUTOCUT_NO_V1`, `AUTOCUT_TARGET_NOT_EMPTY`, `AUTOCUT_TARGET_LOCKED`, `AUTOCUT_TARGET_LINKED`,
+`AUTOCUT_ID_COLLISION`.
+
+### Vorhandener Inhalt im Zielbereich
+
+Zielbereich ist von Beginn des ersten bis Ende des letzten Schnitts. Standard: Abbruch mit `AUTOCUT_TARGET_NOT_EMPTY`, wenn dort
+V1 Clips (bei Medien Schnitten) oder VIS Events und VIS Cues (bei VIS Schnitten) liegen. Mit `replaceExisting: true` wird nur
+dieser Bereich geleert, im selben Undo Schritt: Clips und Events, die herausragen, werden gekuerzt, ein Clip oder Event ueber
+den ganzen Bereich wird geteilt (rechter Teil bekommt die ID `<id>~r`), Cues im Bereich entfallen, Transitions entfernter Clips
+entfallen. Gesperrte V1 Clips (`AUTOCUT_TARGET_LOCKED`) und V1 Clips mit verknuepftem A Clip (`AUTOCUT_TARGET_LINKED`) werden
+abgelehnt, damit nie eine A Spur angefasst wird.
+
+### Export
+
+Die Export Planung (`jobFromProject`) deckt die ganze Songlaenge ab. Die Tests pruefen an jedem Schnittpunkt (und 1 ms davor
+und danach) die Bildquelle und dass kein Frame schwarz ist. Der Export Pfad selbst ist unveraendert.
+
+### Pruefung gegen Zeitbereich und Lade Sanitizer
+
+- Kein Schnitt darf vor 0 oder nach 24 h + 1200 s liegen (Start, Ende, Quellfenster). Sonst `AUTOCUT_INVALID_PLAN`, nichts wird geschrieben.
+- Jeder neue V1 Clip geht durch `sanitizeClip` aus `core/project.ts` (exportiert, gleiche Regeln wie beim Laden). Ist das Ergebnis
+  nicht identisch mit dem gebauten Clip, bricht Apply mit `AUTOCUT_CLIP_NOT_SANITARY` ab.
+- Asset IDs aus dem Plan stehen in Fehlermeldungen nur auf 64 Zeichen gekuerzt, Steuer und Bidi Zeichen werden zu `?`.
+- `stamp` muss ISO 8601 sein (`2026-11-28T10:00:00Z`, hoechstens 40 Zeichen) und wird mit `Date.parse` geprueft.
+
+### Song Pruefung (`options.song`)
+
+`applyAutoCut(session, plan, { song: { assetId, durationMs } })`. Mit `song` verweigert Apply einen veralteten Plan mit
+`AUTOCUT_SONG_MISMATCH`, wenn das Asset im Projekt fehlt (oder `missing` oder nicht Audio ist), seine Dauer um mehr als einen Frame
+von `song.durationMs` abweicht, oder das Plan Ende (gemessen ab dem Start des ersten Schnitts) mehr als einen Frame ueber dem
+Songende liegt. Ein Frame ist hier das Laengere von 1000/30 ms und einem Frame der Plan fps (`plan.options.fps`, 24 fps `ceil`
+laeuft bis zu 41,7 ms ueber das Songende). Der Plan Start ist `shots[0].startMs` und muss zu `options.timelineOffsetMs` passen,
+sonst `AUTOCUT_INVALID_PLAN` (ein erfundener Offset kann die Pruefung nicht umgehen). Ungueltige `options.fps` mit `song` ist
+ebenfalls `AUTOCUT_INVALID_PLAN`. Der echte Song laeuft um 7 ms ueber, das bleibt erlaubt. Ohne `song` laeuft Apply wie bisher
+und meldet die Warnung `AUTOCUT_SONG_NOT_VERIFIED` (Count 1, damit sie im Status Text erscheint). PR-C reicht den Song durch.
+
+`applyAutoCutDetailed(session, plan, options)` in `app/session.ts` liefert zusaetzlich `{ session, summary, error }` mit der
+Summary samt `warnings` (`applyAutoCut` gibt weiter nur die Session zurueck). Die UI zeigt die Warnungen aus der Summary.
+
+### Warnungen (`summary.warnings`, nie eine Ablehnung)
+
+Jede Warnung hat `code`, `count` (Anzahl Clips) und `message`. Die Session zeigt Warnungen mit Anzahl im Status Text.
+
+| Code | Wann |
+| --- | --- |
+| `AUTOCUT_V1_MUTE_AFFECTS_OUTSIDE_CLIPS` | V1 wird stumm geschaltet und es gibt hoerbare Video Clips mit Ton auf V1 ausserhalb des Bereichs. Gezaehlt werden eigene Clips einzeln (ein geteilter Clip zaehlt einmal, fruehere `ac_` Clips zaehlen nicht) |
+| `AUTOCUT_VIS_COVERED_BY_V1` / `_V2` | VIS Schnitte liegen unter eigenen aktiven Clips auf V1 oder V2 (Video gewinnt gegen VIS im Bild) |
+| `AUTOCUT_V1_UNDER_V2` | aktive V2 Clips liegen vor neuen V1 Medien Schnitten und verdecken sie |
+| `AUTOCUT_SONG_NOT_VERIFIED` | `song` wurde nicht uebergeben (Count 1) |
+
+**Nebenwirkung des Standard Mute:** der Mute gilt fuer die ganze Spur V1, nicht nur fuer den Auto-Cut Bereich. Ein eigener V1 Clip
+mit Ton ausserhalb des Bereichs wird im Export stumm. Der Standard bleibt (Entscheidung offen), `silenceMediaAudio: false`
+schaltet den Mute ab, und die Warnung nennt die Zahl der betroffenen Clips.
+
+### Transitions an gekuerzten Randclips
+
+Ein gekuerzter Clip behaelt seine ID, also auch seine Transitions. Eine Transition bleibt nur, wenn ihr Fenster nach dem Kuerzen noch
+komplett in der Ueberlappung ihrer beiden Clips liegt. Sonst wuerde der Export einen Clip blenden, der an dieser Stelle nicht mehr
+im Bild ist. Solche Transitions entfallen im selben Undo Schritt (`summary.transitionsRemoved`, zusammen mit denen entfernter Clips).
+
+### Geteilte IDs (`~r`)
+
+Teilt ein erneutes `replaceExisting` einen schon geteilten Clip, entsteht `X~r~r`, danach `X~r~r~r`. Das bleibt so: die IDs sind
+eindeutig, deterministisch und kollisionsgeprueft, und eine andere Schreibweise haette bereits QA geprueftes Verhalten geaendert.
+
