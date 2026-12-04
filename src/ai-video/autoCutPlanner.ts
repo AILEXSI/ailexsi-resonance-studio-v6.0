@@ -297,8 +297,14 @@ export function timeToFrame(sec: number, fps: number, rounding: AutoCutRounding)
   return (rounding === "ceil" ? Math.ceil(f - 1e-9) : Math.round(f)) + 0;
 }
 
-function frameToMs(frame: number, fps: number): number {
-  return Math.round((frame * 1000) / fps) + 0;
+/**
+ * Project ms of the start of `frame`, exact for the exporter. The exporter renders frame i at `(i / fps) * 1000` ms (same float
+ * expression, webcodecs.ts) and a clip owns every frame with `time >= startMs`. With `floor` of that very value frame k is
+ * the first frame at or after its own cut: `time_k >= floor(time_k)` and `time_(k-1) = time_k - 1000/fps < floor(time_k)`
+ * for every fps up to 240 (the step is at least 4 ms, the fraction below 1 ms). `Math.round` put 167 of 480 real cuts one frame late.
+ */
+export function frameToMs(frame: number, fps: number): number {
+  return Math.floor((frame / fps) * 1000) + 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +315,11 @@ const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFin
 const isInt = (v: unknown): v is number => isNum(v) && Number.isInteger(v);
 
 /** C0, C1, bidi and zero-width characters (same set as the scene planner). No /g (test is stateless). */
-const UNSAFE_POOL_ID_CHARS = /[\u0000-\u001f\u007f\u0080-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
+/**
+ * Control (Cc), format (Cf, incl. bidi marks, joiners, soft hyphen, tag chars), line and paragraph separators (Zl, Zp),
+ * plus U+034F (combining grapheme joiner, category Mn, invisible). No `g` flag: `.test` keeps no lastIndex state.
+ */
+const UNSAFE_POOL_ID_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f]/u;
 
 function isInvalidPoolId(id: string): boolean {
   return id.length === 0 || id.length > MAX_AUTO_CUT_ASSET_ID || UNSAFE_POOL_ID_CHARS.test(id);
@@ -505,13 +515,14 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
     if (a.kind !== "video" && a.kind !== "image" && a.kind !== "audio") return fail("INVALID_POOL", `pool asset ${i} has an unknown kind`);
     if (seenIds.has(a.id)) return fail("INVALID_POOL", `pool asset ${i} has a duplicated id`);
     seenIds.add(a.id);
+    // Every entry is bounded, also audio and missing ones that are never used (fail closed, no silent skip).
+    if (a.durationMs > MAX_AUTO_CUT_ASSET_DURATION_MS) return fail("INVALID_POOL", `pool asset ${i} is longer than 24 h`);
     if (a.kind === "audio") continue;
     if (a.missing === true) {
       missingCount += 1;
       continue;
     }
     if (a.durationMs <= 0) return fail("INVALID_POOL", `pool asset ${i} has no duration`);
-    if (a.durationMs > MAX_AUTO_CUT_ASSET_DURATION_MS) return fail("INVALID_POOL", `pool asset ${i} is longer than 24 h`);
     pool.push({ id: a.id, kind: a.kind, durationMs: Math.round(a.durationMs) });
   }
   pool.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
@@ -532,30 +543,88 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
     }
     return lo;
   };
-  /** Fitting assets in the same id order as a filter over the id-sorted pool (determinism). */
-  const collectFitting = (durMs: number): typeof pool => {
-    const from = lowerBoundDur(durMs);
-    const nFit = videosByDur.length - from;
-    let fitVid: typeof videosById;
-    if (nFit === videosById.length) fitVid = videosById;
-    else if (nFit === 0) fitVid = [];
-    else {
-      fitVid = videosByDur.slice(from);
-      fitVid.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  // Candidate picking without per-shot lists (R1b). The candidates of a shot are all images plus the videos that are at
+  // least as long as the shot, in id order (= pool order). A persistent segment tree over the pool index holds one version per
+  // "videos from position f of the duration order": version[f] = images + videosByDur[f..]. The k-th candidate in id order
+  // and the rank of the previous asset are O(log pool) lookups, so a pick costs O(log pool) instead of O(pool).
+  const poolIndexOf = new Map<string, number>();
+  pool.forEach((a, idx) => poolIndexOf.set(a.id, idx));
+  const treeSize = Math.max(1, pool.length);
+  const treeCap = (pool.length + 1) * (Math.ceil(Math.log2(treeSize)) + 2) + 2;
+  const tLeft = new Int32Array(treeCap);
+  const tRight = new Int32Array(treeCap);
+  const tCount = new Int32Array(treeCap);
+  let tNodes = 1; // node 0 is the empty tree
+  const treeInsert = (root: number, pos: number): number => {
+    const top = tNodes++;
+    let cur = top;
+    let node = root;
+    let lo = 0;
+    let hi = treeSize - 1;
+    for (;;) {
+      tCount[cur] = tCount[node]! + 1;
+      if (lo === hi) break;
+      const mid = (lo + hi) >>> 1;
+      const next = tNodes++;
+      if (pos <= mid) {
+        tLeft[cur] = next;
+        tRight[cur] = tRight[node]!;
+        node = tLeft[node]!;
+        hi = mid;
+      } else {
+        tLeft[cur] = tLeft[node]!;
+        tRight[cur] = next;
+        node = tRight[node]!;
+        lo = mid + 1;
+      }
+      cur = next;
     }
-    if (images.length === 0) return fitVid;
-    if (fitVid.length === 0) return images;
-    const out: typeof pool = [];
-    let i = 0;
-    let v = 0;
-    while (i < images.length && v < fitVid.length) {
-      if (images[i]!.id < fitVid[v]!.id) out.push(images[i++]!);
-      else out.push(fitVid[v++]!);
-    }
-    while (i < images.length) out.push(images[i++]!);
-    while (v < fitVid.length) out.push(fitVid[v++]!);
-    return out;
+    return top;
   };
+  const treeKth = (root: number, k: number): number => {
+    let node = root;
+    let lo = 0;
+    let hi = treeSize - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const l = tLeft[node]!;
+      if (k < tCount[l]!) {
+        node = l;
+        hi = mid;
+      } else {
+        k -= tCount[l]!;
+        node = tRight[node]!;
+        lo = mid + 1;
+      }
+    }
+    return lo;
+  };
+  /** Number of entries with pool index < pos. */
+  const treeCountLess = (root: number, pos: number): number => {
+    let node = root;
+    let lo = 0;
+    let hi = treeSize - 1;
+    let n = 0;
+    while (node !== 0 && lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (pos <= mid) {
+        node = tLeft[node]!;
+        hi = mid;
+      } else {
+        n += tCount[tLeft[node]!]!;
+        node = tRight[node]!;
+        lo = mid + 1;
+      }
+    }
+    return n;
+  };
+  const versions: number[] = new Array<number>(videosByDur.length + 1).fill(0);
+  if (pool.length > 0) {
+    let base = 0;
+    for (const a of images) base = treeInsert(base, poolIndexOf.get(a.id)!);
+    versions[videosByDur.length] = base;
+    for (let f = videosByDur.length - 1; f >= 0; f--) versions[f] = treeInsert(versions[f + 1]!, poolIndexOf.get(videosByDur[f]!.id)!);
+  }
   if (missingCount > 0) warnings.push(`POOL_ASSET_MISSING:${missingCount}`);
   if (opt.sourceMode === "pool" && pool.length === 0) return fail("POOL_EMPTY", "sourceMode pool needs at least one usable video or image asset");
   const sourceModeUsed: "vis" | "pool" = opt.sourceMode === "vis" ? "vis" : pool.length > 0 ? "pool" : "vis";
@@ -564,7 +633,10 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
   const frameOf = (t: number) => timeToFrame(t, fps, rounding);
   const msOfFrame = (f: number) => frameToMs(f, fps);
   const minShotMs = Math.round(opt.minShotSec * 1000);
-  const shotMsBetween = (t0: number, t1: number) => msOfFrame(frameOf(t1)) - msOfFrame(frameOf(t0));
+  // The minimum shot rule decides with the rounded frame length (as before the exact conversion), so the cut structure and
+  // the shot count do not depend on the 1 ms floor of `frameToMs`. A shot can end up 1 ms below `minShotSec`.
+  const roundedMsOfFrame = (f: number) => Math.round((f * 1000) / fps);
+  const shotMsBetween = (t0: number, t1: number) => roundedMsOfFrame(frameOf(t1)) - roundedMsOfFrame(frameOf(t0));
 
   // Segment boundaries: interior section starts snap to the nearest beat.
   const segsRaw: Seg[] = sections.map((s, i) => ({
@@ -715,11 +787,18 @@ export function planAutoCut(input: AutoCutInput, options?: AutoCutOptions): Auto
 
     let source: AutoCutSource | null = null;
     if (sourceModeUsed === "pool") {
-      const fitting = collectFitting(durMs);
-      if (fitting.length > 0) {
-        const nonRepeat = fitting.length > 1 ? fitting.filter((a) => a.id !== prevAsset) : fitting;
-        const cand = nonRepeat.length > 0 ? nonRepeat : fitting;
-        const pick = cand[Math.floor(rand01(seedFrom(opt.seed, i, 1, sf)) * cand.length)]!;
+      const from = lowerBoundDur(durMs);
+      const root = versions[from]!;
+      const n = tCount[root]!;
+      if (n > 0) {
+        // Same choice as filtering the id ordered candidate list: drop the previous asset when there is a choice.
+        const prevIdx = prevAsset === null ? undefined : poolIndexOf.get(prevAsset);
+        const prevRank = n > 1 && prevIdx !== undefined ? treeCountLess(root, prevIdx) : -1;
+        const prevIn = prevRank >= 0 && prevRank < n && treeKth(root, prevRank) === prevIdx;
+        const m = prevIn ? n - 1 : n;
+        let k = Math.floor(rand01(seedFrom(opt.seed, i, 1, sf)) * m);
+        if (prevIn && k >= prevRank) k += 1;
+        const pick = pool[treeKth(root, k)]!;
         if (pick.kind === "image") {
           source = { kind: "image", assetId: pick.id, sourceInMs: 0, sourceOutMs: durMs };
         } else {
