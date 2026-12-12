@@ -1008,6 +1008,15 @@ export function applyMarkerBatch(
 }
 
 /**
+ * One undoable step for a project computed outside the UI (AI Studio Control, timeline.edit / media.import).
+ * Same single withHistory path as every other edit; an unchanged project adds no history entry.
+ */
+export function applyProjectEdit(session: Session, nextProject: Project, status: string): Session {
+  if (nextProject === session.project) return { ...session, status: "No change" };
+  return withHistory(session, nextProject, status);
+}
+
+/**
  * Applies an Auto-Cut plan (PR-A) as ONE undoable step (single withHistory). VIS shots become
  * VIS events, media shots become V1 clips. The plan is re-validated first; on any error the
  * session is returned unchanged except for `error` (no history entry, nothing written).
