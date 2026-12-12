@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lita-core-rom"
+version = "0.1.0"
+description = "L.I.T.A. Core ROM - SHA-256 sealed alignment gate in front of local LLMs (stdlib only)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []          # zero runtime dependencies (stdlib only)
+classifiers = ["Programming Language :: Python :: 3", "Operating System :: OS Independent"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["lita_core_rom"]
+
+[tool.setuptools.package-dir]
+# This directory IS the package: keeps "python3 -m lita_core_rom" working from
+# the repo root with zero install AND "pip install -e ./lita_core_rom" working.
+lita_core_rom = "."
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
