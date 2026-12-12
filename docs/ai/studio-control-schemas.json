@@ -1,0 +1,709 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AILEXSI Resonance Studio V6.0 AI Studio Control commands",
+  "version": "ai-studio-control-1.0.0",
+  "schemaVersion": 5,
+  "commands": [
+    {
+      "name": "project.create",
+      "mcpName": "project_create",
+      "title": "Create project",
+      "description": "Creates a new empty project (schemaVersion 5, tracks V1 V2 A1 A2) and makes it the open project. Optional projectPath saves it right away.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Project name."
+          },
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Where to save the new project (.resonance.json). Optional."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Allow replacing an existing file at projectPath (default false)."
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              25,
+              30
+            ],
+            "description": "Frame rate (default 30, the project frame grid)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project.open",
+      "mcpName": "project_open",
+      "title": "Open project",
+      "description": "Opens a .resonance.json project (schemaVersion 5). Media is relinked by sourcePath through the path policy; unreachable media is reported as missing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of the .resonance.json file."
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              25,
+              30
+            ],
+            "description": "Frame rate (default 30, the project frame grid)."
+          }
+        },
+        "required": [
+          "projectPath"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project.save",
+      "mcpName": "project_save",
+      "title": "Save project",
+      "description": "Saves the open project as JSON (schemaVersion 5). Without projectPath it saves to the path it was opened from or saved to.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Target .resonance.json path (optional)."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Allow replacing another existing file (default false)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project.inspect",
+      "mcpName": "project_inspect",
+      "title": "Inspect project",
+      "description": "Returns tracks, clips, markers (auto DB / ABS / user), VIS events, assets, durationMs, fps, schemaVersion, status, dirty flag and undo/redo depth.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of a .resonance.json project. When given and different from the open project, it is opened first."
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full"
+            ],
+            "description": "summary (default) or full lists."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "audio.import",
+      "mcpName": "audio_import",
+      "title": "Import song",
+      "description": "Imports a local MP3 or WAV (max 256 MB, max 20 min) as an audio asset of the open project. Probes duration and sample rate. placeOnA1 also places it on A1 at 0 (one undo step).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of the .mp3 or .wav."
+          },
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of a .resonance.json project. When given and different from the open project, it is opened first."
+          },
+          "placeOnA1": {
+            "type": "boolean",
+            "description": "Also place it on A1 at 0 (default false; timeline.autocut places it anyway)."
+          },
+          "save": {
+            "type": "boolean",
+            "description": "Save the project back to its path after the change (default false)."
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "audio.analyze",
+      "mcpName": "audio_analyze",
+      "title": "Analyze song (Beat-Slicer)",
+      "description": "Runs the real StemBeatSlicer on the full mix (decoded at 48 kHz like the Lab), then section detection and the Frame Engine scene plan. Returns BPM, confidence, beats, downbeats, energy, sections and the scene plan for the Wan or LTX profile. No 120 BPM fallback: no beat grid = error.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Song path (.mp3/.wav). Default: the imported song of the open project."
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "wan-2.1",
+              "ltx-video",
+              "ltx-video-25",
+              "generic-24"
+            ],
+            "description": "Video model profile for the scene plan (wan-2.1 = Wan 2.1 4n+1 frames at 16 fps, ltx-video = LTX 8n+1 at 24 fps)."
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              25,
+              30
+            ],
+            "description": "Frame rate (default 30, the project frame grid)."
+          },
+          "bpmHint": {
+            "type": "number",
+            "minimum": 40,
+            "maximum": 300,
+            "description": "Optional known BPM; only resolves half/double tempo, never overrides the measurement."
+          },
+          "analysisOut": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Optional .json path to store the full analysis (reusable via analysisPath)."
+          },
+          "includeBeats": {
+            "type": "boolean",
+            "description": "Return the full beat and downbeat lists (default false)."
+          },
+          "maxList": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000,
+            "description": "How many scenes to list (default 12)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "director.plan",
+      "mcpName": "director_plan",
+      "title": "Plan the cut (director)",
+      "description": "Deterministic Auto-Cut plan from the analysis (every interior cut on a beat, exact frame times from fixed code). Optional AI director (env opt-in AILEXSI_AI_DIRECTOR=1, any OpenAI compatible endpoint) proposes a validated JSON recipe per section (cut density, VIS scenes, prompt); invalid or missing AI output falls back to the deterministic plan.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "ai",
+              "deterministic"
+            ],
+            "description": "auto (default): AI only when opted in via env, else deterministic."
+          },
+          "styleHint": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Optional style hint for the AI director."
+          },
+          "sourceMode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "vis",
+              "pool"
+            ],
+            "description": "auto (default): project media when usable, else VIS scenes."
+          },
+          "rounding": {
+            "type": "string",
+            "enum": [
+              "nearest",
+              "ceil"
+            ]
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              25,
+              30
+            ],
+            "description": "Frame rate (default 30, the project frame grid)."
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "analysisPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Optional analysis JSON written by audio.analyze analysisOut."
+          },
+          "maxShots": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20000,
+            "description": "How many shots to list (default 16)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "timeline.autocut",
+      "mcpName": "timeline_autocut",
+      "title": "Auto-Cut onto the timeline",
+      "description": "Song on A1 at 0, cuts as VIS events or V1 clips, downbeat (DB) and section (ABS) markers, all as ONE undo step (applySongAndAutoCut, withHistory). Uses the director.plan options when present.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of a .resonance.json project. When given and different from the open project, it is opened first."
+          },
+          "analysisPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Optional analysis JSON written by audio.analyze analysisOut."
+          },
+          "replaceExisting": {
+            "type": "boolean",
+            "description": "Replace clips / VIS events / A1 clips in the song range (default false)."
+          },
+          "rounding": {
+            "type": "string",
+            "enum": [
+              "nearest",
+              "ceil"
+            ]
+          },
+          "useDirector": {
+            "type": "boolean",
+            "description": "Use the options of the last director.plan (default true)."
+          },
+          "save": {
+            "type": "boolean",
+            "description": "Save the project back to its path after the change (default false)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "timeline.edit",
+      "mcpName": "timeline_edit",
+      "title": "Edit the timeline (atomic)",
+      "description": "Structured edits applied atomically as ONE undo step (withHistory): addClip, moveClip, trimClip, removeClip, addMarker, moveMarker, removeMarker, renameMarker. Any failing op applies nothing. Alternatively undo or redo N steps.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of a .resonance.json project. When given and different from the open project, it is opened first."
+          },
+          "ops": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 500,
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "addClip",
+                    "moveClip",
+                    "trimClip",
+                    "removeClip",
+                    "addMarker",
+                    "moveMarker",
+                    "removeMarker",
+                    "renameMarker"
+                  ]
+                },
+                "clipId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[A-Za-z0-9_:~.-]+$"
+                },
+                "assetId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[A-Za-z0-9_:~.-]+$"
+                },
+                "trackId": {
+                  "type": "string",
+                  "pattern": "^(V[12]|A[0-9]{1,2})$"
+                },
+                "startMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 86400000
+                },
+                "edge": {
+                  "type": "string",
+                  "enum": [
+                    "in",
+                    "out"
+                  ]
+                },
+                "timeMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 86400000
+                },
+                "markerId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[A-Za-z0-9_:~.-]+$"
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                }
+              },
+              "required": [
+                "op"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "undo": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "redo": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Status text of the undo step."
+          },
+          "save": {
+            "type": "boolean",
+            "description": "Save the project back to its path after the change (default false)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "media.import",
+      "mcpName": "media_import",
+      "title": "Import media into the pool",
+      "description": "Adds local video (mp4 mov webm m4v mkv) and image (png jpg webp gif) files to the media pool of the open project (probed; one undo step). Auto-Cut uses them on V1 when sourceMode is auto or pool.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute media path."
+            }
+          },
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of a .resonance.json project. When given and different from the open project, it is opened first."
+          },
+          "save": {
+            "type": "boolean",
+            "description": "Save the project back to its path after the change (default false)."
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "media.generate",
+      "mcpName": "media_generate",
+      "title": "Generate clips (optional local model)",
+      "description": "Optional: asks a local video generator (ComfyUI with a Wan/LTX workflow, or any local HTTP generator) for one clip per section and adds them to the media pool. OFF by default (env AILEXSI_MEDIA_GEN=1), loopback only, timeout and size caps. When off or failing, nothing breaks: Auto-Cut falls back to the project media or the VIS scenes.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of a .resonance.json project. When given and different from the open project, it is opened first."
+          },
+          "outDir": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Directory for generated clips (outside the repository)."
+          },
+          "maxClips": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "description": "Default 8."
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "wan-2.1",
+              "ltx-video",
+              "ltx-video-25",
+              "generic-24"
+            ],
+            "description": "Video model profile for the scene plan (wan-2.1 = Wan 2.1 4n+1 frames at 16 fps, ltx-video = LTX 8n+1 at 24 fps)."
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 64,
+            "maximum": 3840
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 64,
+            "maximum": 2160
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "save": {
+            "type": "boolean",
+            "description": "Save the project back to its path after the change (default false)."
+          }
+        },
+        "required": [
+          "outDir"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "export.render",
+      "mcpName": "export_render",
+      "title": "Render MP4",
+      "description": "Renders the open project to an MP4 with the real Studio exporter (exportWithWebCodecs in headless Chrome, real project audio mix encoded to AAC with ffmpeg). Returns a verified report: path, durationMs, sizeBytes, sha256, frameCount and the ffprobe video/audio streams. outPath must be outside the repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute path of a .resonance.json project. When given and different from the open project, it is opened first."
+          },
+          "outPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute .mp4 output path (outside the repository)."
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 3840,
+            "description": "Default 1280."
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 2160,
+            "description": "Default 720."
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              25,
+              30
+            ],
+            "description": "Frame rate (default 30, the project frame grid)."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 10000,
+            "maximum": 21600000,
+            "description": "Default 3600000."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Replace an existing file (default false)."
+          }
+        },
+        "required": [
+          "outPath"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "pipeline.run_music_video",
+      "mcpName": "pipeline_run_music_video",
+      "title": "Song in, finished music video out",
+      "description": "One call: project.create -> audio.import -> audio.analyze -> media.import (optional) -> media.generate (optional, falls back to media/VIS) -> director.plan -> timeline.autocut -> project.save -> export.render. Writes <name>.resonance.json, <name>.analysis.json, <name>.mp4 and <name>.report.json into outDir and returns the verified MP4 report.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "songPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Absolute .mp3 or .wav path."
+          },
+          "outDir": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Output directory (outside the repository)."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "Base name of the output files (default from the song file name)."
+          },
+          "mediaPaths": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute media path."
+            }
+          },
+          "generateMedia": {
+            "type": "boolean",
+            "description": "Try media.generate (default false; needs AILEXSI_MEDIA_GEN=1)."
+          },
+          "director": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "ai",
+                  "deterministic"
+                ]
+              },
+              "styleHint": {
+                "type": "string",
+                "maxLength": 300
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "wan-2.1",
+              "ltx-video",
+              "ltx-video-25",
+              "generic-24"
+            ],
+            "description": "Video model profile for the scene plan (wan-2.1 = Wan 2.1 4n+1 frames at 16 fps, ltx-video = LTX 8n+1 at 24 fps)."
+          },
+          "sourceMode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "vis",
+              "pool"
+            ]
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 3840
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 2160
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              25,
+              30
+            ],
+            "description": "Frame rate (default 30, the project frame grid)."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Replace existing output files (default false)."
+          }
+        },
+        "required": [
+          "songPath",
+          "outDir"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
