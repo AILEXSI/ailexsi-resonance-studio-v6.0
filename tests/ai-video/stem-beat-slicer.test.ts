@@ -6,6 +6,7 @@ import {
   decodeAndAnalyzeStem,
   detectOnsets,
   detectPeaks,
+  estimateLocalTempo,
   frameCountFor,
   MAX_DURATION_SEC,
   MAX_SAMPLE_RATE,
@@ -772,5 +773,151 @@ describe("parseWav (CLI, no extra decoder)", () => {
     expect(() =>
       parseWav(buildWav({ channels: [new Float32Array(4)], sampleRate: 44100, format: 3, bits: 32, dataSize: 5 })),
     ).toThrow(/not a multiple of the frame size/);
+  });
+});
+
+describe("StemBeatSlicer: full-mix tempo drift, subdivisions and multi-cue downbeats", () => {
+  function synthesizeFullMix(opts: {
+    durationSec: number;
+    bpmAtTime: (t: number) => number;
+    sixteenthHats?: boolean;
+    barChords?: boolean;
+    sampleRate?: number;
+  }): { samples: Float32Array; beatTimes: number[] } {
+    const sr = opts.sampleRate ?? SR;
+    const n = Math.round(opts.durationSec * sr);
+    const out = new Float32Array(n);
+    const beatTimes: number[] = [];
+    let t = 0.25;
+    while (t < opts.durationSec - 0.1) {
+      beatTimes.push(t);
+      t += 60 / opts.bpmAtTime(t);
+    }
+
+    // Equal-amplitude four-on-the-floor kicks on every beat + optional 16th hi-hats
+    const rand = lcg(20261223);
+    for (let bi = 0; bi < beatTimes.length; bi++) {
+      const bt = beatTimes[bi];
+      const nextBt = bi + 1 < beatTimes.length ? beatTimes[bi + 1] : bt + 60 / opts.bpmAtTime(bt);
+      const period = nextBt - bt;
+      const start = Math.round(bt * sr);
+      const kickLen = Math.round(0.085 * sr);
+      for (let i = 0; i < kickLen && start + i < n; i++) {
+        const u = i / sr;
+        const freq = 52 + 95 * Math.exp(-u * 38);
+        out[start + i] += 0.55 * Math.sin(2 * Math.PI * freq * u) * Math.exp(-u * 26);
+      }
+      if (opts.sixteenthHats) {
+        for (let sub = 0; sub < 4; sub++) {
+          const hs = Math.round((bt + (sub * period) / 4) * sr);
+          const hLen = Math.round(0.025 * sr);
+          for (let i = 0; i < hLen && hs + i < n; i++) {
+            const u = i / sr;
+            out[hs + i] += (sub === 0 ? 0.12 : 0.07) * (rand() * 2 - 1) * Math.exp(-u * 95);
+          }
+        }
+      }
+      // Harmonic chord pad changing on bar 1 (every 4 beats)
+      if (opts.barChords) {
+        const chords = [
+          [220.0, 261.63, 329.63, 440.0], // Am
+          [174.61, 220.0, 261.63, 349.23], // F
+          [130.81, 164.81, 196.0, 261.63], // C
+          [196.0, 246.94, 293.66, 392.0], // G
+        ];
+        const barIdx = Math.floor(bi / 4);
+        const freqs = chords[barIdx % chords.length];
+        const bStart = Math.round(bt * sr);
+        const bEnd = Math.min(n, Math.round(nextBt * sr));
+        for (let i = bStart; i < bEnd; i++) {
+          const u = i / sr;
+          let pad = 0;
+          for (const f of freqs) pad += Math.sin(2 * Math.PI * f * u);
+          out[i] += 0.22 * pad;
+        }
+      }
+    }
+    return { samples: out, beatTimes };
+  }
+
+  it("tracks smooth tempo drift (143 -> 150 BPM) over 72 s with high confidence and no beat slips", () => {
+    const sig = synthesizeFullMix({
+      durationSec: 72,
+      bpmAtTime: (t) => (t < 24 ? 143 : t < 48 ? 143 + (7 * (t - 24)) / 24 : 150),
+      sixteenthHats: false,
+      barChords: true,
+    });
+    const env = computeOnsetEnvelope(sig.samples, SR);
+    const lt = estimateLocalTempo(env, 60 / 146);
+    expect(lt.localPeriods).not.toBeNull();
+    expect(lt.medianLocalAcf).toBeGreaterThan(0.35);
+
+    const r = analyzeStemSamples(sig.samples, SR);
+    expect(r.status).toBe("OK");
+    expect(r.bpm).not.toBeNull();
+    expect(r.bpm!).toBeGreaterThan(143);
+    expect(r.bpm!).toBeLessThan(150);
+    expect(r.bpmConfidence).toBeGreaterThan(0.35);
+    expect(r.warnings).not.toContain("BPM_LOW_CONFIDENCE");
+
+    // Check beat interval stability: no >8% single-beat slips
+    const dts: number[] = [];
+    for (let i = 1; i < r.beats.length; i++) dts.push(r.beats[i].time - r.beats[i - 1].time);
+    const med = [...dts].sort((a, b) => a - b)[Math.floor(dts.length / 2)];
+    const slips = dts.filter((dt) => Math.abs(dt - med) > 0.08 * med).length;
+    expect(slips).toBe(0);
+  });
+
+  it("detects downbeats on a four-on-the-floor full mix with equal kicks, 16th hats, and bar-1 chord changes", () => {
+    const sig = synthesizeFullMix({
+      durationSec: 32,
+      bpmAtTime: () => 144,
+      sixteenthHats: true,
+      barChords: true,
+    });
+    const r = analyzeStemSamples(sig.samples, SR);
+    expect(r.status).toBe("OK");
+    expect(r.analysis.gridOnsetAgreement).toBeGreaterThan(0.5);
+    expect(r.bpmConfidence).toBeGreaterThan(0.4);
+    expect(r.downbeatConfidence).toBeGreaterThan(0.1);
+    expect(r.warnings).not.toContain("DOWNBEAT_LOW_CONFIDENCE");
+
+    // Downbeats should align with chord-change bar starts (every 4th ground-truth beat)
+    const barStarts = sig.beatTimes.filter((_, idx) => idx % 4 === 0);
+    let matched = 0;
+    for (const db of r.downbeats) {
+      const j = nearestIndex(barStarts, db);
+      if (j >= 0 && Math.abs(barStarts[j] - db) <= 0.05) matched++;
+    }
+    expect(matched / Math.max(1, r.downbeats.length)).toBeGreaterThan(0.8);
+  });
+
+  it("keeps bpmConfidence low on long (45 s) non-rhythmic irregular transients (no confidence inflation)", () => {
+    const sr = SR;
+    const duration = 45;
+    const n = sr * duration;
+    const samples = new Float32Array(n);
+    const rand = lcg(999123);
+    let t = 0.2;
+    while (t < duration - 0.2) {
+      const start = Math.round(t * sr);
+      const len = Math.round(0.05 * sr);
+      const amp = 0.3 + 0.5 * rand();
+      for (let i = 0; i < len && start + i < n; i++) {
+        const u = i / sr;
+        samples[start + i] += amp * Math.sin(2 * Math.PI * (65 + 70 * Math.exp(-u * 35)) * u) * Math.exp(-u * 35);
+      }
+      t += 0.17 + 0.71 * rand();
+    }
+    const r = analyzeStemSamples(samples, sr);
+    const confident = r.status === "OK" && r.bpmConfidence >= 0.3;
+    expect(confident).toBe(false);
+  });
+
+  it("estimateLocalTempo leaves short (< 36 s) buffers untouched", () => {
+    const sig = synthesizeFullMix({ durationSec: 16, bpmAtTime: () => 128 });
+    const env = computeOnsetEnvelope(sig.samples, SR);
+    const lt = estimateLocalTempo(env, 60 / 128);
+    expect(lt.localPeriods).toBeNull();
   });
 });

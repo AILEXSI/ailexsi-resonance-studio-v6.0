@@ -427,6 +427,110 @@ function noveltyCurve(env: OnsetEnvelope): Float64Array {
   return out;
 }
 
+function computeNormalizedAcf(seg: ArrayLike<number>, lMin: number, lMax: number): Float64Array {
+  const n = seg.length;
+  const top = Math.min(lMax + 1, n - 2);
+  const r = new Float64Array(Math.max(0, top + 2));
+  if (n < 4 || top < lMin) return r;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += seg[i];
+  mean /= n;
+  const c = new Float64Array(n);
+  let e0 = 0;
+  for (let i = 0; i < n; i++) {
+    c[i] = seg[i] - mean;
+    e0 += c[i] * c[i];
+  }
+  if (!(e0 > 0)) return r;
+  const var0 = e0 / n;
+  for (let lag = Math.max(1, lMin - 1); lag <= top + 1 && lag < n; lag++) {
+    let s = 0;
+    for (let i = 0; i + lag < n; i++) s += c[i] * c[i + lag];
+    r[lag] = s / (n - lag) / var0;
+  }
+  return r;
+}
+
+export interface LocalTempoTrack {
+  /** Smoothed beat period in frames for every envelope frame, or null when the audio is too short/non-periodic. */
+  localPeriods: Float64Array | null;
+  /** Median local ACF peak across active 24 s windows within +-10% of the global period. */
+  medianLocalAcf: number;
+}
+
+/**
+ * Estimates a smooth local beat-period curve over overlapping 24 s windows
+ * constrained within +-10% of the global period. Preserves tempo-drift tracking
+ * on long full-mix tracks (e.g. 143 -> 150 -> 144 BPM) while keeping short
+ * signals unchanged.
+ */
+export function estimateLocalTempo(
+  env: OnsetEnvelope,
+  globalPeriodSec: number,
+  options: { minBpm?: number; maxBpm?: number } = {},
+): LocalTempoTrack {
+  const fr = env.frameRate;
+  const nov = noveltyCurve(env);
+  const n = nov.length;
+  const globalPeriod = globalPeriodSec * fr;
+  const winFrames = Math.round(24 * fr);
+  const hopFrames = Math.round(12 * fr);
+  if (!(globalPeriod >= 2) || n < Math.round(winFrames * 1.5)) {
+    return { localPeriods: null, medianLocalAcf: 0 };
+  }
+  const minBpm = options.minBpm ?? 60;
+  const maxBpm = options.maxBpm ?? 200;
+  const lMin = Math.max(2, Math.floor(Math.max((60 * fr) / maxBpm, globalPeriod * 0.9)));
+  const lMax = Math.min(Math.ceil((60 * fr) / minBpm), Math.ceil(globalPeriod * 1.1));
+  if (lMax <= lMin) return { localPeriods: null, medianLocalAcf: 0 };
+
+  const windows: { center: number; periodFrames: number; r: number }[] = [];
+  for (let start = 0; start + winFrames <= n; start += hopFrames) {
+    const seg = nov.subarray(start, start + winFrames);
+    const r = computeNormalizedAcf(seg, lMin, lMax);
+    let best = lMin;
+    for (let lag = lMin + 1; lag <= lMax && lag < r.length; lag++) {
+      if (r[lag] > r[best]) best = lag;
+    }
+    const prev = best > 0 ? r[best - 1] : r[best];
+    const next = best + 1 < r.length ? r[best + 1] : r[best];
+    const lagF = best + parabolicOffset(prev, r[best], next);
+    windows.push({ center: start + winFrames / 2, periodFrames: lagF, r: clamp01(r[best]) });
+  }
+  if (windows.length === 0) return { localPeriods: null, medianLocalAcf: 0 };
+
+  const acfs = windows.map((w) => w.r).sort((a, b) => a - b);
+  const medianLocalAcf = acfs[Math.floor(acfs.length * 0.5)];
+  const strong = windows.filter((w) => w.r >= 0.3);
+  if (strong.length < 2) return { localPeriods: null, medianLocalAcf };
+
+  // 3-point median filter over strong windows to reject single-window outliers.
+  const smoothed = strong.map((w, idx) => {
+    const vals = [w.periodFrames];
+    if (idx > 0) vals.push(strong[idx - 1].periodFrames);
+    if (idx + 1 < strong.length) vals.push(strong[idx + 1].periodFrames);
+    vals.sort((a, b) => a - b);
+    return { center: w.center, periodFrames: vals[Math.floor(vals.length / 2)] };
+  });
+
+  const localPeriods = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    if (i <= smoothed[0].center) {
+      localPeriods[i] = smoothed[0].periodFrames;
+    } else if (i >= smoothed[smoothed.length - 1].center) {
+      localPeriods[i] = smoothed[smoothed.length - 1].periodFrames;
+    } else {
+      let j = 0;
+      while (j + 1 < smoothed.length && smoothed[j + 1].center < i) j++;
+      const a = smoothed[j];
+      const b = smoothed[j + 1];
+      const frac = (i - a.center) / Math.max(1, b.center - a.center);
+      localPeriods[i] = a.periodFrames * (1 - frac) + b.periodFrames * frac;
+    }
+  }
+  return { localPeriods, medianLocalAcf };
+}
+
 /**
  * BPM by autocorrelation of the onset novelty curve over the BPM range,
  * octave correction (prefer double tempo when its correlation is strong,
@@ -569,7 +673,12 @@ function fitGrid(nov: Float64Array, periodFrames: number): { period: number; pha
  * The best path is backtracked from the strongest score within the last
  * period. Returns sorted beat times (seconds, frame resolution) in [0, duration).
  */
-export function trackBeats(env: OnsetEnvelope, periodSec: number, tightness = 100): number[] {
+export function trackBeats(
+  env: OnsetEnvelope,
+  periodSec: number,
+  tightness = 100,
+  localPeriods?: Float64Array | null,
+): number[] {
   const fr = env.frameRate;
   const nov = noveltyCurve(env);
   const n = nov.length;
@@ -584,33 +693,61 @@ export function trackBeats(env: OnsetEnvelope, periodSec: number, tightness = 10
   const local = new Float64Array(n);
   for (let i = 0; i < n; i++) local[i] = std > 0 ? nov[i] / std : 0;
 
-  const minLag = Math.max(1, Math.round(period / 2));
-  const maxLag = Math.max(minLag, Math.round(period * 2));
-  const penalty = new Float64Array(maxLag + 1);
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    const l = Math.log(lag / period);
-    penalty[lag] = tightness * l * l;
-  }
+  const useLocal = localPeriods !== undefined && localPeriods !== null && localPeriods.length === n;
   const score = new Float64Array(n);
   const back = new Int32Array(n).fill(-1);
-  for (let t = 0; t < n; t++) {
-    let best = -Infinity;
-    let arg = -1;
-    for (let lag = minLag; lag <= maxLag && t - lag >= 0; lag++) {
-      const c = score[t - lag] - penalty[lag];
-      if (c > best) {
-        best = c;
-        arg = t - lag;
+
+  if (useLocal) {
+    for (let t = 0; t < n; t++) {
+      const p = localPeriods[t];
+      const minLag = Math.max(1, Math.round(p * 0.85));
+      const maxLag = Math.max(minLag, Math.round(p * 1.15));
+      let best = -Infinity;
+      let arg = -1;
+      for (let lag = minLag; lag <= maxLag && t - lag >= 0; lag++) {
+        const l = Math.log(lag / p);
+        const c = score[t - lag] - tightness * l * l;
+        if (c > best) {
+          best = c;
+          arg = t - lag;
+        }
+      }
+      if (arg >= 0 && best > 0) {
+        score[t] = local[t] + best;
+        back[t] = arg;
+      } else {
+        score[t] = local[t];
       }
     }
-    if (arg >= 0 && best > 0) {
-      score[t] = local[t] + best;
-      back[t] = arg;
-    } else {
-      score[t] = local[t];
+  } else {
+    const minLag = Math.max(1, Math.round(period / 2));
+    const maxLag = Math.max(minLag, Math.round(period * 2));
+    const penalty = new Float64Array(maxLag + 1);
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      const l = Math.log(lag / period);
+      penalty[lag] = tightness * l * l;
+    }
+    for (let t = 0; t < n; t++) {
+      let best = -Infinity;
+      let arg = -1;
+      for (let lag = minLag; lag <= maxLag && t - lag >= 0; lag++) {
+        const c = score[t - lag] - penalty[lag];
+        if (c > best) {
+          best = c;
+          arg = t - lag;
+        }
+      }
+      if (arg >= 0 && best > 0) {
+        score[t] = local[t] + best;
+        back[t] = arg;
+      } else {
+        score[t] = local[t];
+      }
     }
   }
-  let last = Math.max(0, n - Math.round(period));
+
+  const endPeriod = useLocal ? localPeriods[n - 1] : period;
+  let last = Math.max(0, n - Math.round(endPeriod));
   for (let t = last; t < n; t++) if (score[t] > score[last]) last = t;
   const frames: number[] = [];
   for (let t = last; t >= 0; t = back[t]) {
@@ -619,16 +756,18 @@ export function trackBeats(env: OnsetEnvelope, periodSec: number, tightness = 10
   }
   frames.reverse();
   const duration = env.flux.length > 0 ? (env.flux.length * env.hopSize) / env.sampleRate : 0;
-  // Extend with the global period where the path does not reach the edges (e.g. silent intro).
+  // Extend with the local/global period where the path does not reach the edges (e.g. silent intro).
   const out: number[] = [];
   if (frames.length > 0) {
+    const startPeriodSec = useLocal ? localPeriods[0] / fr : periodSec;
+    const endPeriodSec = useLocal ? localPeriods[n - 1] / fr : periodSec;
     const first = frames[0] / fr;
     const lead: number[] = [];
-    for (let t = first - periodSec; t >= 0; t -= periodSec) lead.push(t);
+    for (let t = first - startPeriodSec; t >= 0; t -= startPeriodSec) lead.push(t);
     lead.reverse();
     out.push(...lead);
     for (const f of frames) out.push(f / fr);
-    for (let t = frames[frames.length - 1] / fr + periodSec; t < duration; t += periodSec) out.push(t);
+    for (let t = frames[frames.length - 1] / fr + endPeriodSec; t < duration; t += endPeriodSec) out.push(t);
   }
   return out.filter((t) => t >= 0 && t < duration);
 }
@@ -647,10 +786,30 @@ function windowMax(values: ArrayLike<number>, center: number, halfWin: number): 
  * highest mean accent becomes beat 1. A kick alone does not make a downbeat:
  * with equal kicks on every beat the confidence is near 0.
  */
+function cosineDistance(u: Float64Array, v: Float64Array): number {
+  let dot = 0;
+  let nu = 0;
+  let nv = 0;
+  for (let i = 0; i < u.length; i++) {
+    dot += u[i] * v[i];
+    nu += u[i] * u[i];
+    nv += v[i] * v[i];
+  }
+  return nu > 0 && nv > 0 ? Math.max(0, 1 - dot / Math.sqrt(nu * nv)) : 0;
+}
+
+function l1Distance(u: Float64Array, v: Float64Array): number {
+  let s = 0;
+  for (let i = 0; i < u.length; i++) s += Math.abs(u[i] - v[i]);
+  return u.length > 0 ? s / u.length : 0;
+}
+
 export function detectDownbeats(
   env: OnsetEnvelope,
   beatTimes: number[],
   beatsPerBar: number,
+  samples?: Float32Array,
+  sampleRate?: number,
 ): { beats: BeatEvent[]; confidence: number; phase: number; scores: number[] } {
   const nb = beatTimes.length;
   if (nb === 0) return { beats: [], confidence: 0, phase: 0, scores: [] };
@@ -662,7 +821,7 @@ export function detectDownbeats(
   const maxFull = Math.max(...full, 0);
   const accent = low.map((l, i) => (maxLow > 0 ? l / maxLow : 0) + 0.5 * (maxFull > 0 ? full[i] / maxFull : 0));
 
-  const scores: number[] = [];
+  const accentMeans: number[] = [];
   for (let o = 0; o < beatsPerBar; o++) {
     let sum = 0;
     let cnt = 0;
@@ -670,7 +829,114 @@ export function detectDownbeats(
       sum += accent[b];
       cnt++;
     }
-    scores.push(cnt > 0 ? sum / cnt : 0);
+    accentMeans.push(cnt > 0 ? sum / cnt : 0);
+  }
+
+  let scores = accentMeans.slice();
+
+  // Multi-cue harmonic/spectral bar-change analysis when PCM samples are available.
+  // Breaks ties on four-on-the-floor full mixes where every beat has an equal kick,
+  // while remaining identically zero on identical-kick drum stems.
+  if (samples && sampleRate && sampleRate > 0 && nb >= beatsPerBar * 2 && beatsPerBar > 1) {
+    const frameSize = 2048;
+    const fft = createFft(frameSize);
+    const win = hannWindow(frameSize);
+    const half = frameSize >> 1;
+    const re = new Float64Array(frameSize);
+    const im = new Float64Array(frameSize);
+    const kMin = Math.max(1, Math.round((60 * frameSize) / sampleRate));
+    const kMax = Math.min(half, Math.round((4000 * frameSize) / sampleRate));
+    const pcMap = new Int8Array(half + 1).fill(-1);
+    for (let k = kMin; k <= kMax; k++) {
+      const hz = (k * sampleRate) / frameSize;
+      const midi = Math.round(69 + 12 * Math.log2(hz / 440));
+      pcMap[k] = ((midi % 12) + 12) % 12;
+    }
+    const edges = [30, 80, 160, 320, 640, 1280, 2560, 5120, 12000];
+    const binEdges = edges.map((hz) => Math.max(1, Math.min(half, Math.round((hz * frameSize) / sampleRate))));
+    const chromas: Float64Array[] = new Array(nb);
+    const bands: Float64Array[] = new Array(nb);
+    const fallbackPeriod = nb > 1 ? beatTimes[nb - 1] - beatTimes[nb - 2] : 0.5;
+
+    for (let b = 0; b < nb; b++) {
+      const t0 = beatTimes[b];
+      const t1 = b + 1 < nb ? beatTimes[b + 1] : t0 + fallbackPeriod;
+      const ch = new Float64Array(12);
+      const bd = new Float64Array(8);
+      for (const frac of [0.2, 0.6]) {
+        const center = Math.round((t0 + frac * (t1 - t0)) * sampleRate);
+        const start = center - half;
+        for (let i = 0; i < frameSize; i++) {
+          const idx = start + i;
+          re[i] = (idx >= 0 && idx < samples.length ? samples[idx] : 0) * win[i];
+          im[i] = 0;
+        }
+        fft(re, im);
+        for (let k = 1; k <= half; k++) {
+          const pwr = re[k] * re[k] + im[k] * im[k];
+          const pc = pcMap[k];
+          if (pc >= 0) ch[pc] += pwr;
+        }
+        for (let bi = 0; bi < 8; bi++) {
+          let sum = 0;
+          for (let k = binEdges[bi]; k < binEdges[bi + 1]; k++) sum += re[k] * re[k] + im[k] * im[k];
+          bd[bi] += Math.log1p(sum);
+        }
+      }
+      let norm = 0;
+      for (let i = 0; i < 12; i++) norm += ch[i] * ch[i];
+      norm = Math.sqrt(norm);
+      if (norm > 0) for (let i = 0; i < 12; i++) ch[i] /= norm;
+      chromas[b] = ch;
+      bands[b] = bd;
+    }
+
+    const sCh = new Float64Array(beatsPerBar);
+    const sBarCh = new Float64Array(beatsPerBar);
+    const sBd = new Float64Array(beatsPerBar);
+    const cnt = new Float64Array(beatsPerBar);
+    const cntBar = new Float64Array(beatsPerBar);
+
+    for (let b = 1; b < nb; b++) {
+      const p = b % beatsPerBar;
+      sCh[p] += cosineDistance(chromas[b - 1], chromas[b]);
+      sBd[p] += l1Distance(bands[b - 1], bands[b]);
+      cnt[p]++;
+      if (b >= beatsPerBar && b + beatsPerBar <= nb) {
+        const cPrev = new Float64Array(12);
+        const cNext = new Float64Array(12);
+        for (let k = 0; k < beatsPerBar; k++) {
+          for (let i = 0; i < 12; i++) {
+            cPrev[i] += chromas[b - beatsPerBar + k][i];
+            cNext[i] += chromas[b + k][i];
+          }
+        }
+        sBarCh[p] += cosineDistance(cPrev, cNext);
+        cntBar[p]++;
+      }
+    }
+
+    const mCh = Array.from(sCh, (v, i) => (cnt[i] > 0 ? v / cnt[i] : 0));
+    const mBarCh = Array.from(sBarCh, (v, i) => (cntBar[i] > 0 ? v / cntBar[i] : 0));
+    const mBd = Array.from(sBd, (v, i) => (cnt[i] > 0 ? v / cnt[i] : 0));
+    const maxCh = Math.max(...mCh, 0);
+    const maxBarCh = Math.max(...mBarCh, 0);
+    const maxBd = Math.max(...mBd, 0);
+
+    const useCh = maxCh >= 0.05;
+    const useBarCh = maxBarCh >= 0.04;
+    const useBd = maxBd >= 0.4;
+    if (useCh || useBarCh || useBd) {
+      const chDenom = Math.max(maxCh, 0.08);
+      const barDenom = Math.max(maxBarCh, 0.06);
+      const bdDenom = Math.max(maxBd, 0.5);
+      scores = accentMeans.map((acc, p) => {
+        const chPart = useCh ? mCh[p] / chDenom : 0;
+        const barPart = useBarCh ? mBarCh[p] / barDenom : 0;
+        const bdPart = useBd ? mBd[p] / bdDenom : 0;
+        return acc + 0.5 * (chPart + barPart + bdPart);
+      });
+    }
   }
   let bestO = 0;
   for (let o = 1; o < beatsPerBar; o++) if (scores[o] > scores[bestO] + 1e-12) bestO = o;
@@ -934,7 +1200,13 @@ export function analyzeStemSamples(
 
   let beats: BeatEvent[] = [];
   if (tempo && tempo.acfPeak >= 0.1) {
-    const tracked = trackBeats(env, tempo.periodSec);
+    const localTempo = estimateLocalTempo(env, tempo.periodSec, {
+      minBpm: options.minBpm,
+      maxBpm: options.maxBpm,
+    });
+    const tracked = localTempo.localPeriods
+      ? trackBeats(env, tempo.periodSec, 350, localTempo.localPeriods)
+      : trackBeats(env, tempo.periodSec);
     const grid = tracked.filter((t) => t < duration);
     if (grid.length >= 2) {
       const span = grid[grid.length - 1] - grid[0];
@@ -942,24 +1214,42 @@ export function analyzeStemSamples(
       tempo.periodSec = meanPeriod;
       tempo.bpm = 60 / meanPeriod;
     }
-    const onsetTimes = onsets.map((o) => o.time);
+    const salientOnsets: number[] = [];
     const tol = Math.min(0.07, 0.12 * tempo.periodSec);
-    let salient = 0;
     let onGrid = 0;
     for (let i = 0; i < onsets.length; i++) {
       if (onsets[i].salience < 0.2) continue;
-      salient++;
-      const j = nearestIndex(grid, onsetTimes[i]);
-      if (j >= 0 && Math.abs(grid[j] - onsetTimes[i]) <= tol) onGrid++;
+      const t = onsets[i].time;
+      salientOnsets.push(t);
+      const j = nearestIndex(grid, t);
+      if (j >= 0 && Math.abs(grid[j] - t) <= tol) onGrid++;
     }
-    const agreement = salient > 0 ? onGrid / salient : 0;
+    const onsetAgreement = salientOnsets.length > 0 ? onGrid / salientOnsets.length : 0;
+    // Chance-corrected beat-to-onset agreement: avoids penalizing full mixes with
+    // dense 8th/16th-note subdivisions while still scoring near 0 on random onsets.
+    let beatAgreement = 0;
+    if (grid.length > 0 && salientOnsets.length > 0 && duration > 0) {
+      let beatsHit = 0;
+      for (let i = 0; i < grid.length; i++) {
+        const j = nearestIndex(salientOnsets, grid[i]);
+        if (j >= 0 && Math.abs(salientOnsets[j] - grid[i]) <= tol) beatsHit++;
+      }
+      const beatHitRate = beatsHit / grid.length;
+      const lambda = salientOnsets.length / duration;
+      const pRand = 1 - Math.exp(-2 * tol * lambda);
+      beatAgreement = pRand < 0.999 ? clamp01((beatHitRate - pRand) / (1 - pRand)) : 0;
+    }
+    const agreement = Math.max(onsetAgreement, beatAgreement);
+    const effectiveAcf = localTempo.localPeriods
+      ? Math.max(tempo.acfPeak, localTempo.medianLocalAcf)
+      : tempo.acfPeak;
     base.analysis.gridOnsetAgreement = agreement;
     base.bpm = tempo.bpm;
     base.beatPeriodSec = tempo.periodSec;
     base.bpmCandidates = tempo.candidates;
-    base.bpmConfidence = clamp01(tempo.acfPeak * agreement);
+    base.bpmConfidence = clamp01(effectiveAcf * agreement);
     if (base.bpmConfidence < 0.3) warnings.push("BPM_LOW_CONFIDENCE");
-    const db = detectDownbeats(env, grid, beatsPerBar);
+    const db = detectDownbeats(env, grid, beatsPerBar, samples, sr);
     beats = db.beats;
     base.beats = beats;
     base.downbeats = beats.filter((b) => b.beatPosition === 1).map((b) => b.time);
